@@ -67,7 +67,6 @@ def edit_export_jianying(edit_id: str, project_name: str) -> dict:
 
         if exporter is not None:
             draft_path = exporter.write(timeline, name)
-            draft_path = server._require_within(draft_path, output_dir, must_exist=True)
             result = {
                 "strategy": "direct_write",
                 "draft_path": str(draft_path),
