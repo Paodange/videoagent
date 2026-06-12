@@ -53,9 +53,9 @@ def draft_project_path(project_name: str) -> Path:
     异常:
         RuntimeError: 草稿名称含路径分隔符，或无法获取 LOCALAPPDATA 环境变量时抛出。
     """
-    # 防止路径穿越：name 属性只保留最后一段，若不一致说明含分隔符
-    if Path(project_name).name != project_name:
-        raise RuntimeError("目标草稿名称不能包含路径")
+    # 防止路径穿越：拒绝空字符串、"."、".." 以及含路径分隔符的名称
+    if not project_name or project_name in {".", ".."} or Path(project_name).name != project_name:
+        raise RuntimeError("目标草稿名称不能为空或包含路径字符")
     local = os.environ.get("LOCALAPPDATA")
     if not local:
         raise RuntimeError("无法获得 LOCALAPPDATA，不能定位剪映原生草稿")
@@ -208,26 +208,30 @@ def detect_jianying_version(
     exe = executable_path if executable_path is not None else _default_executable_path()
     root = draft_root if draft_root is not None else _default_draft_root()
 
-    # 优先通过可执行文件版本号判断
-    if exe.is_file():
-        ver = _read_exe_version(exe)
-        if ver is not None:
-            return JianyingVersionInfo(
-                version=ver,
-                encrypted_drafts=ver >= _ENCRYPTION_THRESHOLD,
-                detection_method="executable",
-                executable_path=exe,
-            )
+    try:
+        # 优先通过可执行文件版本号判断
+        if exe.is_file():
+            ver = _read_exe_version(exe)
+            if ver is not None:
+                return JianyingVersionInfo(
+                    version=ver,
+                    encrypted_drafts=ver >= _ENCRYPTION_THRESHOLD,
+                    detection_method="executable",
+                    executable_path=exe,
+                )
 
-    # 退而通过草稿内容首字节判断
-    encrypted = _check_draft_encrypted(root)
-    if encrypted is not None:
-        return JianyingVersionInfo(
-            version=None,
-            encrypted_drafts=encrypted,
-            detection_method="draft_content",
-            executable_path=None,
-        )
+        # 退而通过草稿内容首字节判断
+        encrypted = _check_draft_encrypted(root)
+        if encrypted is not None:
+            return JianyingVersionInfo(
+                version=None,
+                encrypted_drafts=encrypted,
+                detection_method="draft_content",
+                executable_path=None,
+            )
+    except Exception:
+        # 任何 OSError 或其他异常均保守返回加密状态
+        pass
 
     # 两种方法均失败，保守返回加密状态
     return JianyingVersionInfo(

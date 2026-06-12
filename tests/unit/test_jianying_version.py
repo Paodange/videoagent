@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -111,8 +111,20 @@ def test_detect_returns_unknown_when_both_steps_fail(tmp_path, monkeypatch):
 
 def test_draft_project_path_rejects_path_traversal(monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", "C:\\Users\\test\\AppData\\Local")
-    with pytest.raises(RuntimeError, match="不能包含路径"):
+    with pytest.raises(RuntimeError, match="不能为空或包含路径字符"):
         draft_project_path("../其他草稿")
+
+
+def test_draft_project_path_rejects_dotdot(monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", "C:\\Users\\test\\AppData\\Local")
+    with pytest.raises(RuntimeError, match="不能为空或包含路径字符"):
+        draft_project_path("..")
+
+
+def test_draft_project_path_rejects_empty(monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", "C:\\Users\\test\\AppData\\Local")
+    with pytest.raises(RuntimeError, match="不能为空或包含路径字符"):
+        draft_project_path("")
 
 
 def test_draft_project_path_returns_correct_path(monkeypatch):
