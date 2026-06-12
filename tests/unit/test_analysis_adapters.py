@@ -303,3 +303,90 @@ def test_visual_analyzer_is_unavailable_by_default_and_rejects_paths() -> None:
     )
     with pytest.raises(AnalysisAdapterError, match="不接受文件路径"):
         analyzer.analyze_keyframe("C:/private/keyframe.jpg")
+
+
+def test_visual_analyzer_sends_multi_image_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证多图输入构造包含多个 image_url 的用户消息并解析结构化字段。
+
+    参数:
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    received: list[Request] = []
+    content = json.dumps(
+        {
+            "summary": "人物站起来走向窗边",
+            "tags": [],
+            "confidence": 0.85,
+            "shot_size": "medium",
+            "emotion": "calm",
+            "color_mood": "warm",
+            "camera_movement": "static",
+            "scene_type": "indoor",
+        }
+    )
+
+    def fake_urlopen(request: Request, timeout: float):
+        """模拟视觉模型 HTTP 调用并记录请求。
+
+        参数:
+            request: 适配器构造的 HTTP 请求。
+            timeout: 请求超时时间。
+
+        返回:
+            假 OpenAI-compatible 响应。
+        """
+        received.append(request)
+        return _FakeResponse(content)
+
+    monkeypatch.setattr("video_agent.adapters.models.vision.urlopen", fake_urlopen)
+    analyzer = OpenAICompatibleVisualAnalyzer(
+        VisualAnalyzerConfig("https://example.invalid/v1", "vision")
+    )
+
+    result = analyzer.analyze_keyframe([b"frame1", b"frame2", b"frame3"])
+
+    payload = json.loads(received[0].data)
+    user_content = payload["messages"][1]["content"]
+    image_items = [item for item in user_content if item.get("type") == "image_url"]
+    assert len(image_items) == 3
+    assert result.shot_size == "medium"
+    assert result.emotion == "calm"
+    assert result.camera_movement == "static"
+    assert result.scene_type == "indoor"
+
+
+def test_visual_analyzer_structured_fields_default_to_none_when_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证旧格式响应（无结构化字段）向后兼容，新字段默认为 None。
+
+    参数:
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    content = json.dumps({"summary": "海边日落", "tags": [], "confidence": 0.9})
+    monkeypatch.setattr(
+        "video_agent.adapters.models.vision.urlopen",
+        lambda r, timeout: _FakeResponse(content),
+    )
+    analyzer = OpenAICompatibleVisualAnalyzer(
+        VisualAnalyzerConfig("https://example.invalid/v1", "vision")
+    )
+
+    result = analyzer.analyze_keyframe(b"frame")
+
+    assert result.shot_size is None
+    assert result.emotion is None
+    assert result.color_mood is None
+    assert result.camera_movement is None
+    assert result.scene_type is None
+
+
+def test_visual_analyzer_rejects_empty_frame_list() -> None:
+    """验证空列表输入抛出明确的领域错误。"""
+    analyzer = OpenAICompatibleVisualAnalyzer(
+        VisualAnalyzerConfig("https://example.invalid/v1", "vision")
+    )
+    with pytest.raises(AnalysisAdapterError, match="不能为空"):
+        analyzer.analyze_keyframe([])
