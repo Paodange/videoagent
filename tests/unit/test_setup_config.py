@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from typer.testing import CliRunner
+
+from video_agent.cli import app
 from video_agent.setup_config import generate_setup_config
 
 
@@ -50,3 +53,11 @@ def test_no_appdata_env_falls_back_to_home(tmp_path):
     result = generate_setup_config(exe_dir, home)
     assert "video-agent-mcp.exe" in result
     assert "video-agent" in result
+
+
+def test_doctor_setup_prints_mcp_config():
+    """doctor --setup 输出包含 video-agent-mcp.exe。"""
+    runner = CliRunner()
+    result = runner.invoke(app, ["doctor", "--setup"])
+    # doctor may exit non-zero if env tools missing; we only check output content
+    assert "video-agent-mcp.exe" in result.output

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import sys
 import zipfile
 from pathlib import Path
 
@@ -28,6 +30,7 @@ from video_agent.adapters.jianying import (
     run_jianying_import_task,
 )
 from video_agent.media import MediaProbeError, probe_media
+from video_agent.setup_config import generate_setup_config
 from video_agent.timeline import Timeline
 
 
@@ -37,11 +40,15 @@ app.add_typer(diagnostics_app, name="diagnostics")
 
 
 @app.command("doctor")
-def doctor(json_output: bool = typer.Option(False, "--json", help="Print JSON output.")) -> None:
+def doctor(
+    json_output: bool = typer.Option(False, "--json", help="Print JSON output."),
+    setup: bool = typer.Option(False, "--setup", help="追加 Cherry Studio MCP Server 配置片段。"),
+) -> None:
     """检查本地必需视频工具是否可用。
 
     参数:
         json_output: 是否以 JSON 格式输出检测报告。
+        setup: 是否在报告末尾追加 Cherry Studio MCP Server 配置片段。
     """
     report = doctor_report()
     if json_output:
@@ -55,6 +62,10 @@ def doctor(json_output: bool = typer.Option(False, "--json", help="Print JSON ou
         typer.echo(f"Config: {'present' if report['config']['exists'] else 'missing'}")
         typer.echo(f"SQLite data writable: {'yes' if report['sqlite_data']['writable'] else 'no'}")
         typer.echo(f"Ready: {'yes' if report['ready'] else 'no'}")
+    if setup:
+        exe_dir = Path(sys.argv[0]).parent.resolve()
+        appdata = Path(os.environ.get("APPDATA", "") or str(Path.home()))
+        typer.echo(generate_setup_config(exe_dir, appdata))
     if not report["ready"]:
         raise typer.Exit(code=1)
 
