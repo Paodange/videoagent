@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "video-agent": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "C:\\Project\\SuperAgent",
+        "run",
+        "video-agent-mcp"
+      ],
+      "env": {
+        "VIDEO_AGENT_DATA_DIR": "C:\\Project\\SuperAgent\\.video-agent-data"
+      }
+    }
+  }
+}

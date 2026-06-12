@@ -1,0 +1,2258 @@
+from __future__ import annotations
+
+import os
+from ipaddress import ip_address
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from threading import RLock
+from typing import Callable
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from mcp.server.fastmcp import FastMCP
+
+from video_agent.adapters.ffmpeg.keyframes import extract_keyframe
+from video_agent.adapters.ffmpeg.preview import render_preview
+from video_agent.adapters.models import (
+    FasterWhisperConfig,
+    FasterWhisperTranscriber,
+    OpenAICompatibleVisualAnalyzer,
+    VisualAnalyzerConfig,
+)
+from video_agent.analysis import (
+    AnalysisCapability,
+    AnalysisCapabilityState,
+    AnalysisReport,
+    CapabilityStatus,
+    MaterialAnalysis,
+    MaterialAnalysisStatus,
+    MaterialSegment,
+    detect_video_segments,
+    stable_segment_id,
+)
+from video_agent.analysis.finished import (
+    build_finished_video_metrics,
+    stable_finished_video_id,
+)
+from video_agent.analysis.interfaces import (
+    CapabilityUnavailableError,
+    TranscriptSpan,
+    Transcriber,
+    VisualAnalyzer,
+)
+from video_agent.config import TrialConfig, TrialMode, load_trial_config
+from video_agent.editing import search_segments, select_materials_with_fallback
+from video_agent.media.probe import probe_media
+from video_agent.mcp.jianying_tools import edit_export_jianying
+from video_agent.models import ModelGatewayConfig, OpenAICompatibleModelGateway
+from video_agent.projects import FinishedVideoReport
+from video_agent.security import REDACTED, redact, validate_project_directories
+from video_agent.storage import SQLiteRecordStore
+from video_agent.styles import (
+    FinishedVideoMetrics,
+    StyleDimension,
+    StyleProfileVersion,
+    apply_style_profile,
+    learn_style_profile,
+    revise_style_profile,
+)
+from video_agent.timeline import Canvas, Clip, Timeline, Track, TrackType
+
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
+MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | {".mp3", ".wav", ".m4a", ".jpg", ".jpeg", ".png"}
+mcp = FastMCP("Video Agent", json_response=True)
+_STATE_LOCK = RLock()
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="video-agent")
+_RECOVERED_DATA_DIRS: set[Path] = set()
+
+
+def _trial_config() -> tuple[TrialConfig, bool]:
+    """读取 MCP Server 当前试用配置和强制执行状态。
+
+    返回:
+        试用配置，以及是否因显式设置环境变量而强制执行配置。
+
+    异常:
+        OSError: 显式配置文件存在但无法读取时抛出。
+        json.JSONDecodeError: 显式配置文件不是合法 JSON 时抛出。
+        pydantic.ValidationError: 显式配置内容不符合严格 Schema 时抛出。
+    """
+    path = os.environ.get("VIDEO_AGENT_TRIAL_CONFIG", "").strip()
+    if not path:
+        return TrialConfig(), False
+    return load_trial_config(Path(path)), True
+
+
+def _safe_error_message(error: Exception) -> str:
+    """生成不包含环境变量 API key 的可持久化错误消息。
+
+    参数:
+        error: 待转换为安全文本的异常。
+
+    返回:
+        已移除已知模型凭据并经过通用脱敏的错误消息。
+    """
+    message = str(error)
+    for name in ("VIDEO_AGENT_MODEL_API_KEY", "VIDEO_AGENT_VISION_API_KEY"):
+        if secret := os.environ.get(name):
+            message = message.replace(secret, REDACTED)
+    return str(redact(message))
+
+
+def _is_local_gateway_url(base_url: str) -> bool:
+    """使用结构化 URL 解析判断模型网关是否指向本机。
+
+    参数:
+        base_url: 待判断的模型网关基础 URL。
+
+    返回:
+        URL 使用 HTTP(S) 且主机为 localhost 或回环 IP 时返回真。
+    """
+    try:
+        parsed = urlsplit(base_url)
+    except ValueError:
+        return False
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.hostname.lower() == "localhost":
+        return True
+    try:
+        return ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_supported_gateway_url(base_url: str) -> bool:
+    """判断模型网关 URL 是否为无内嵌凭据的 HTTP(S) 地址。
+
+    参数:
+        base_url: 待判断的模型网关基础 URL。
+
+    返回:
+        URL 结构有效、使用 HTTP(S) 且未内嵌凭据时返回真。
+    """
+    try:
+        parsed = urlsplit(base_url)
+        return (
+            parsed.scheme in {"http", "https"}
+            and parsed.hostname is not None
+            and parsed.username is None
+            and parsed.password is None
+        )
+    except ValueError:
+        return False
+
+
+def _model_gateway_denial(base_url: str) -> str | None:
+    """按 TrialConfig 判断文本模型网关是否应被拒绝。
+
+    参数:
+        base_url: 待连接的文本模型网关基础 URL。
+
+    返回:
+        允许创建网关时返回空值，否则返回可持久化的拒绝原因。
+    """
+    config, enforce = _trial_config()
+    if not enforce:
+        return None
+    if not _is_supported_gateway_url(base_url):
+        return "TrialConfig 拒绝无效或内嵌凭据的模型网关 URL"
+    if config.mode == TrialMode.OFFLINE:
+        return "TrialConfig offline 模式禁止使用模型网关"
+    if config.mode == TrialMode.LOCAL_MODEL and not _is_local_gateway_url(base_url):
+        return "TrialConfig local_model 模式仅允许 localhost 或回环 IP 模型网关"
+    if config.mode == TrialMode.CLOUD_MODEL and not config.allow_cloud_model:
+        return "TrialConfig 未授权云模型"
+    return None
+
+
+def _create_model_gateway() -> tuple[OpenAICompatibleModelGateway | None, str | None]:
+    """按环境配置和 TrialConfig 许可创建文本模型网关。
+
+    返回:
+        已授权且配置完整时返回模型网关和空原因，否则返回空网关和回退原因。
+
+    异常:
+        ValueError: 模型环境配置或显式 TrialConfig 不合法时抛出。
+    """
+    config = ModelGatewayConfig.from_env()
+    if config is None:
+        return None, "模型网关未配置"
+    if denial := _model_gateway_denial(config.base_url):
+        return None, denial
+    return OpenAICompatibleModelGateway(config), None
+
+
+def _visual_gateway_denial(project: dict) -> str | None:
+    """按项目授权与 TrialConfig 判断视觉模型网关是否应被拒绝。
+
+    参数:
+        project: 已通过授权完整性校验的项目记录。
+
+    返回:
+        允许创建视觉分析器或视觉网关未配置时返回空值，否则返回拒绝原因。
+    """
+    visual_config = VisualAnalyzerConfig.from_env()
+    if visual_config is None:
+        return None
+    config, enforce = _trial_config()
+    if not enforce:
+        return None
+    if not _is_supported_gateway_url(visual_config.base_url):
+        return "TrialConfig 拒绝无效或内嵌凭据的视觉网关 URL"
+    if config.mode == TrialMode.OFFLINE:
+        return "TrialConfig offline 模式禁止使用视觉模型网关"
+    if config.mode == TrialMode.LOCAL_MODEL:
+        if _is_local_gateway_url(visual_config.base_url):
+            return None
+        return "TrialConfig local_model 模式仅允许 localhost 或回环 IP 视觉网关"
+    if not config.allow_cloud_model:
+        return "TrialConfig 未授权云模型"
+    if _is_local_gateway_url(visual_config.base_url):
+        return None
+    if not config.allow_remote_visual_analysis:
+        return "TrialConfig 未授权远程视觉分析"
+    if not project.get("allow_remote_visual_analysis", False):
+        return "项目未授权远程视觉分析"
+    return None
+
+
+def _create_project_visual_analyzer(
+    project: dict,
+) -> tuple[VisualAnalyzer | None, str | None]:
+    """按项目授权与 TrialConfig 许可创建视觉分析器。
+
+    参数:
+        project: 已通过授权完整性校验的项目记录。
+
+    返回:
+        已授权且配置完整时返回视觉分析器和空原因，否则返回空分析器和原因。
+
+    异常:
+        ValueError: 视觉环境配置或显式 TrialConfig 不合法时抛出。
+    """
+    if denial := _visual_gateway_denial(project):
+        return None, denial
+    analyzer = _create_visual_analyzer()
+    return analyzer, None if analyzer is not None else "视觉分析能力未配置"
+
+
+def _validate_project_directories(
+    materials_dir: Path, output_dir: Path, finished_videos_dir: Path | None
+) -> tuple[Path, Path, Path | None]:
+    """按当前 TrialConfig 解析并校验项目目录。
+
+    参数:
+        materials_dir: 项目素材目录。
+        output_dir: 项目输出目录。
+        finished_videos_dir: 可选历史成片目录。
+
+    返回:
+        解析符号链接后的素材、输出和可选历史成片目录。
+
+    异常:
+        PermissionError: 显式配置后任一目录未位于预批准根目录时抛出。
+        OSError: 显式配置文件无法读取时抛出。
+    """
+    config, enforce = _trial_config()
+    materials, output, finished = validate_project_directories(
+        materials_dir,
+        output_dir,
+        finished_videos_dir or materials_dir,
+        config.allowed_material_roots,
+        config.allowed_output_roots,
+        enforce=enforce,
+    )
+    return materials, output, finished if finished_videos_dir is not None else None
+
+
+def _now() -> str:
+    """生成当前 UTC 时间字符串。
+
+    返回:
+        ISO 8601 格式的 UTC 时间字符串。
+    """
+    return datetime.now(UTC).isoformat()
+
+
+def _material_id(project_id: str, relative_path: str) -> str:
+    """根据项目和相对路径生成稳定素材 ID。
+
+    参数:
+        project_id: 素材所属项目 ID。
+        relative_path: 素材相对于授权素材目录的 POSIX 路径。
+
+    返回:
+        不读取文件内容的稳定素材 ID。
+    """
+    digest = sha256(f"{project_id}\0{relative_path}".encode()).hexdigest()
+    return f"material_{digest}"
+
+
+def _style_pointer_id(project_id: str, profile_id: str) -> str:
+    """生成项目内风格画像当前指针的稳定记录 ID。
+
+    参数:
+        project_id: 画像所属项目 ID。
+        profile_id: 项目内稳定画像 ID。
+
+    返回:
+        不包含业务文本和路径字符的稳定记录 ID。
+    """
+    digest = sha256(f"{project_id}\0{profile_id}".encode()).hexdigest()
+    return f"style_profile_{digest}"
+
+
+def _finished_metrics(project_id: str, content_type: str) -> list[FinishedVideoMetrics]:
+    """读取并严格校验项目指定内容类型的历史成片指标。
+
+    参数:
+        project_id: 指标所属项目 ID。
+        content_type: 待筛选的内容类型。
+
+    返回:
+        通过归属和稳定 ID 校验的指标列表。
+
+    异常:
+        ValueError: 指标归属、稳定 ID 或内容被篡改，或没有匹配指标时抛出。
+    """
+    metrics: list[FinishedVideoMetrics] = []
+    for stored in _list_records("finished_video_metrics"):
+        if stored.get("project_id") != project_id:
+            continue
+        relative_path = stored.get("relative_path")
+        video_id = stored.get("video_id")
+        payload = {key: stored.get(key) for key in FinishedVideoMetrics.model_fields}
+        try:
+            metric = FinishedVideoMetrics.model_validate(payload)
+        except Exception as error:
+            raise ValueError(f"历史成片指标记录已被篡改: {video_id}") from error
+        if (
+            stored.get("id") != video_id
+            or not isinstance(relative_path, str)
+            or stable_finished_video_id(project_id, relative_path) != video_id
+        ):
+            raise ValueError(f"历史成片指标记录已被篡改: {video_id}")
+        if metric.content_type == content_type:
+            metrics.append(metric)
+    if not metrics:
+        raise ValueError("没有目标内容类型的历史成片指标")
+    return metrics
+
+
+def _style_pointer(project_id: str, profile_id: str) -> dict:
+    """读取并校验项目风格画像当前版本指针。
+
+    参数:
+        project_id: 画像所属项目 ID。
+        profile_id: 项目内稳定画像 ID。
+
+    返回:
+        通过归属校验的当前版本指针。
+
+    异常:
+        ValueError: 指针不存在或归属、ID 被篡改时抛出。
+    """
+    pointer_id = _style_pointer_id(project_id, profile_id)
+    pointer = _read("style_profiles", pointer_id)
+    if (
+        pointer.get("id") != pointer_id
+        or pointer.get("project_id") != project_id
+        or pointer.get("profile_id") != profile_id
+        or not isinstance(pointer.get("current_version"), int)
+        or not isinstance(pointer.get("current_version_id"), str)
+    ):
+        raise ValueError(f"风格画像当前指针已被篡改: {profile_id}")
+    return pointer
+
+
+def _style_version(
+    project_id: str, profile_id: str, version_id: str
+) -> StyleProfileVersion:
+    """读取并校验不可变风格画像版本。
+
+    参数:
+        project_id: 画像所属项目 ID。
+        profile_id: 项目内稳定画像 ID。
+        version_id: 待读取不可变版本 ID。
+
+    返回:
+        通过严格 Schema 和归属校验的画像版本。
+
+    异常:
+        ValueError: 版本不存在、Schema 或归属被篡改时抛出。
+    """
+    try:
+        profile = StyleProfileVersion.model_validate(
+            _read("style_profile_versions", version_id)
+        )
+    except Exception as error:
+        raise ValueError(f"风格画像版本已被篡改或不存在: {version_id}") from error
+    if (
+        profile.id != version_id
+        or profile.project_id != project_id
+        or profile.profile_id != profile_id
+    ):
+        raise ValueError(f"风格画像版本归属已被篡改: {version_id}")
+    for evidence in profile.evidence:
+        stored = _read("style_evidence", evidence.id)
+        expected = evidence.model_dump(mode="json")
+        if (
+            stored.get("project_id") != project_id
+            or stored.get("profile_id") != profile_id
+            or not isinstance(stored.get("version"), int)
+            or stored["version"] <= 0
+            or not isinstance(stored.get("version_id"), str)
+            or any(stored.get(key) != value for key, value in expected.items())
+        ):
+            raise ValueError(f"风格证据记录已被篡改: {evidence.id}")
+    return profile
+
+
+def _style_version_by_number(
+    project_id: str, profile_id: str, version: int
+) -> StyleProfileVersion:
+    """按版本号读取项目内不可变风格画像。
+
+    参数:
+        project_id: 画像所属项目 ID。
+        profile_id: 项目内稳定画像 ID。
+        version: 待读取的正整数版本号。
+
+    返回:
+        匹配且通过归属校验的画像版本。
+
+    异常:
+        ValueError: 版本号无效、不存在或记录被篡改时抛出。
+    """
+    if version <= 0:
+        raise ValueError("画像版本号必须大于零")
+    matches = [
+        record
+        for record in _list_records("style_profile_versions")
+        if record.get("project_id") == project_id
+        and record.get("profile_id") == profile_id
+        and record.get("version") == version
+    ]
+    if len(matches) != 1 or not isinstance(matches[0].get("id"), str):
+        raise ValueError(f"风格画像版本不存在或记录冲突: {profile_id} v{version}")
+    return _style_version(project_id, profile_id, matches[0]["id"])
+
+
+def _persist_style_profile(profile: StyleProfileVersion) -> dict:
+    """持久化不可变画像版本、证据及当前指针。
+
+    参数:
+        profile: 待持久化的新画像版本。
+
+    返回:
+        新画像版本的 JSON 字典。
+    """
+    payload = profile.model_dump(mode="json")
+    if any(
+        item.get("id") == profile.id for item in _list_records("style_profile_versions")
+    ):
+        raise ValueError(f"风格画像版本已存在，不能覆盖: {profile.id}")
+    existing_evidence = {
+        item.get("id"): item for item in _list_records("style_evidence")
+    }
+    for evidence in profile.evidence:
+        existing = existing_evidence.get(evidence.id)
+        expected = evidence.model_dump(mode="json")
+        if existing is not None:
+            if (
+                existing.get("project_id") != profile.project_id
+                or existing.get("profile_id") != profile.profile_id
+                or not isinstance(existing.get("version"), int)
+                or existing["version"] <= 0
+                or not isinstance(existing.get("version_id"), str)
+                or any(existing.get(key) != value for key, value in expected.items())
+            ):
+                raise ValueError(f"风格证据记录已被篡改: {evidence.id}")
+    # 完成全部碰撞校验后写版本，最后更新当前指针，避免暴露不完整版本。
+    _write("style_profile_versions", payload)
+    for evidence in profile.evidence:
+        if evidence.id in existing_evidence:
+            continue
+        expected = evidence.model_dump(mode="json")
+        _write(
+            "style_evidence",
+            {
+                **expected,
+                "id": evidence.id,
+                "project_id": profile.project_id,
+                "profile_id": profile.profile_id,
+                "version": profile.version,
+                "version_id": profile.id,
+            },
+        )
+    _write(
+        "style_profiles",
+        {
+            "id": _style_pointer_id(profile.project_id, profile.profile_id),
+            "project_id": profile.project_id,
+            "profile_id": profile.profile_id,
+            "content_type": profile.content_type,
+            "current_version": profile.version,
+            "current_version_id": profile.id,
+            "updated_at": _now(),
+        },
+    )
+    return payload
+
+
+def _retrieval_capability() -> AnalysisCapabilityState:
+    """生成本地确定性关键词检索能力状态。
+
+    返回:
+        检索能力状态。
+    """
+    return AnalysisCapabilityState(
+        capability=AnalysisCapability.RETRIEVAL,
+        status=CapabilityStatus.AVAILABLE,
+        detail="已支持本地确定性关键词检索",
+    )
+
+
+def _create_transcriber() -> Transcriber | None:
+    """按环境变量创建转录适配器。
+
+    返回:
+        显式配置 Whisper 模型时返回转录适配器，否则返回空值。
+    """
+    config = FasterWhisperConfig.from_env()
+    if config is None:
+        return None
+    return FasterWhisperTranscriber(
+        config.model_name, config.device, config.compute_type
+    )
+
+
+def _create_visual_analyzer() -> VisualAnalyzer | None:
+    """按独立视觉环境变量创建视觉分析适配器。
+
+    返回:
+        显式配置视觉网关时返回视觉分析适配器，否则返回空值。
+    """
+    config = VisualAnalyzerConfig.from_env()
+    return OpenAICompatibleVisualAnalyzer(config) if config else None
+
+
+def _unavailable_capability(
+    capability: AnalysisCapability,
+    enabled: bool,
+    configured: bool,
+    detail: str | None = None,
+) -> AnalysisCapabilityState:
+    """生成未启用或未配置能力的状态。
+
+    参数:
+        capability: 待描述的分析能力。
+        enabled: 本次调用是否启用该能力。
+        configured: 当前环境是否已配置该能力。
+        detail: 可选的明确不可用原因。
+
+    返回:
+        明确标记为不可用的能力状态。
+    """
+    resolved_detail = detail or (
+        "本次分析未启用该能力" if not enabled else "能力未配置"
+    )
+    if detail is None and enabled and configured:
+        resolved_detail = "基础分析失败，未执行该能力"
+    return AnalysisCapabilityState(
+        capability=capability,
+        status=CapabilityStatus.UNAVAILABLE
+        if not configured or not enabled
+        else CapabilityStatus.FAILED,
+        detail=resolved_detail,
+    )
+
+
+def _segment_transcript(
+    spans: list[TranscriptSpan], start_ms: int, end_ms: int
+) -> str | None:
+    """合并与素材片段时间范围重叠的转录文本。
+
+    参数:
+        spans: 单个素材的一次完整转录结果。
+        start_ms: 素材片段开始时间，单位为毫秒。
+        end_ms: 素材片段结束时间，单位为毫秒。
+
+    返回:
+        合并后的转录文本；没有重叠文本时返回空值。
+    """
+    texts = [
+        span.text for span in spans if span.start_ms < end_ms and span.end_ms > start_ms
+    ]
+    return " ".join(texts) or None
+
+
+def _data_dir() -> Path:
+    """获取并创建 MCP Server 本地数据目录。
+
+    返回:
+        MCP Server 本地数据目录绝对路径。
+
+    异常:
+        OSError: 数据目录无法创建时抛出。
+        ValueError: 旧 JSON 记录损坏或与数据库冲突时抛出。
+        sqlite3.Error: 数据库初始化、迁移或恢复失败时抛出。
+    """
+    path = Path(
+        os.environ.get("VIDEO_AGENT_DATA_DIR", Path.home() / ".video-agent")
+    ).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    _recover_interrupted_tasks(path)
+    return path
+
+
+def _recover_interrupted_tasks(data_dir: Path) -> None:
+    """在 SQLite 中收口服务重启前遗留的异步任务，且不自动重放任务。
+
+    参数:
+        data_dir: 当前 MCP Server 使用的数据目录。
+
+    异常:
+        OSError: 遗留 JSON 记录无法读取时抛出。
+        ValueError: 旧记录损坏、键名非法或与数据库冲突时抛出。
+        sqlite3.Error: 数据库初始化、迁移、读取或写入失败时抛出。
+    """
+    with _STATE_LOCK:
+        if data_dir in _RECOVERED_DATA_DIRS:
+            return
+        storage = SQLiteRecordStore(data_dir)
+        for task in storage.list_records("tasks"):
+            if task.get("status") not in {"queued", "running", "cancel_requested"}:
+                continue
+            cancelled = (
+                task.get("cancel_requested") or task["status"] == "cancel_requested"
+            )
+            task.update(
+                status="cancelled" if cancelled else "interrupted",
+                message=(
+                    "MCP Server 重启，取消请求已收口，任务未自动重放"
+                    if cancelled
+                    else "MCP Server 重启，任务已中断，未自动重放"
+                ),
+                result=None,
+                updated_at=_now(),
+                restart_reason="MCP Server 重启，进程内异步任务无法恢复",
+            )
+            storage.write("tasks", task)
+        # 仅在完整扫描成功后登记，失败时允许下一次访问重新尝试。
+        _RECOVERED_DATA_DIRS.add(data_dir)
+
+
+def _write(kind: str, record: dict) -> dict:
+    """原子写入一条 SQLite 业务记录。
+
+    参数:
+        kind: 记录类别。
+        record: 必须包含 `id` 的可序列化记录。
+
+    返回:
+        原样返回写入的记录。
+
+    异常:
+        KeyError: 记录缺少 `id` 时抛出。
+        TypeError: 记录无法序列化为 JSON 时抛出。
+        ValueError: 记录类别或 ID 包含路径字符时抛出。
+        sqlite3.Error: 数据库写入失败时抛出。
+    """
+    with _STATE_LOCK:
+        return SQLiteRecordStore(_data_dir()).write(kind, record)
+
+
+def _read(kind: str, record_id: str) -> dict:
+    """读取一条本地 SQLite 业务记录。
+
+    参数:
+        kind: 记录类别。
+        record_id: 记录稳定 ID。
+
+    返回:
+        解析后的记录字典。
+
+    异常:
+        ValueError: 记录不存在或键名非法时抛出。
+        sqlite3.Error: 数据库读取失败时抛出。
+    """
+    with _STATE_LOCK:
+        return SQLiteRecordStore(_data_dir()).read(kind, record_id)
+
+
+def _delete(kind: str, record_id: str) -> bool:
+    """删除一条本地 SQLite 业务记录。
+
+    参数:
+        kind: 记录类别。
+        record_id: 待删除记录稳定 ID。
+
+    返回:
+        记录存在并被删除时返回 True，否则返回 False。
+
+    异常:
+        ValueError: 记录类别或 ID 包含路径字符时抛出。
+        sqlite3.Error: 数据库删除失败时抛出。
+    """
+    with _STATE_LOCK:
+        return SQLiteRecordStore(_data_dir()).delete(kind, record_id)
+
+
+def _list_records(kind: str) -> list[dict]:
+    """列出指定类别的全部 SQLite 业务记录。
+
+    参数:
+        kind: 记录类别。
+
+    返回:
+        按记录 ID 排序的记录字典列表。
+
+    异常:
+        ValueError: 记录类别包含路径字符时抛出。
+        sqlite3.Error: 数据库读取失败时抛出。
+    """
+    with _STATE_LOCK:
+        return SQLiteRecordStore(_data_dir()).list_records(kind)
+
+
+def _clear_material_analysis(
+    material_id: str, analysis_dir: Path, *, delete_analysis: bool
+) -> None:
+    """安全删除单素材旧片段记录和授权目录内关键帧。
+
+    参数:
+        material_id: 待清理素材稳定 ID。
+        analysis_dir: 项目授权输出目录下的分析产物目录。
+        delete_analysis: 是否同时删除素材分析记录。
+
+    异常:
+        ValueError: 关键帧路径越过授权分析目录时抛出。
+        OSError: 关键帧或记录无法删除时抛出。
+    """
+    for record in _list_records("material_segments"):
+        if record.get("material_id") != material_id:
+            continue
+        keyframe_path = record.get("keyframe_path")
+        if keyframe_path:
+            keyframe = _require_within(Path(keyframe_path), analysis_dir)
+            keyframe.unlink(missing_ok=True)
+        _delete("material_segments", record["id"])
+    material_dir = _require_within(analysis_dir / material_id, analysis_dir)
+    if material_dir.is_dir():
+        for path in sorted(
+            material_dir.rglob("*"), key=lambda item: len(item.parts), reverse=True
+        ):
+            authorized = _require_within(path, analysis_dir)
+            if authorized.is_file() or authorized.is_symlink():
+                authorized.unlink(missing_ok=True)
+            elif authorized.is_dir():
+                authorized.rmdir()
+        material_dir.rmdir()
+    if delete_analysis:
+        _delete("material_analyses", material_id)
+
+
+def _require_within(path: Path, directory: Path, *, must_exist: bool = False) -> Path:
+    """校验路径位于指定授权目录内。
+
+    参数:
+        path: 待校验的文件或目录路径。
+        directory: 允许访问的授权目录。
+        must_exist: 是否要求待校验路径当前存在。
+
+    返回:
+        解析符号链接后的绝对路径。
+
+    异常:
+        ValueError: 路径越过授权目录或要求存在但实际不存在时抛出。
+    """
+    resolved, root = path.resolve(), directory.resolve()
+    if must_exist and not resolved.exists():
+        raise ValueError(f"授权路径不存在: {resolved}")
+    try:
+        resolved.relative_to(root)
+    except ValueError as error:
+        raise ValueError(f"路径越过授权目录: {resolved}") from error
+    return resolved
+
+
+def _authorized_project(project_id: str) -> dict:
+    """读取项目并校验创建时固化的目录授权。
+
+    参数:
+        project_id: 待读取项目 ID。
+
+    返回:
+        通过授权校验的项目记录。
+
+    异常:
+        ValueError: 项目记录、项目 ID 或授权目录被篡改时抛出。
+        OSError: 记录无法读取时抛出。
+    """
+    project = _read("projects", project_id)
+    authorization = _read("project_authorizations", project_id)
+    if (
+        project.get("id") != project_id
+        or authorization.get("id") != project_id
+        or project.get("materials_dir") != authorization.get("materials_dir")
+        or project.get("output_dir") != authorization.get("output_dir")
+        or project.get("finished_videos_dir")
+        != authorization.get("finished_videos_dir")
+        or project.get("allow_remote_visual_analysis", False)
+        != authorization.get("allow_remote_visual_analysis", False)
+    ):
+        raise ValueError(f"项目记录授权信息已被篡改: {project_id}")
+    project.setdefault("finished_videos_dir", None)
+    project.setdefault("allow_remote_visual_analysis", False)
+    return project
+
+
+def _authorized_edit(edit_id: str) -> tuple[dict, dict]:
+    """读取剪辑并校验项目归属及全部素材引用。
+
+    参数:
+        edit_id: 待读取剪辑 ID。
+
+    返回:
+        通过授权校验的剪辑记录和所属项目记录。
+
+    异常:
+        ValueError: 剪辑归属被篡改、素材不存在或素材越过授权目录时抛出。
+        OSError: 记录无法读取时抛出。
+    """
+    edit = _read("edits", edit_id)
+    binding = _read("edit_authorizations", edit_id)
+    if edit.get("id") != edit_id or edit.get("project_id") != binding.get("project_id"):
+        raise ValueError(f"剪辑记录归属已被篡改: {edit_id}")
+    project = _authorized_project(edit["project_id"])
+    timeline = Timeline.model_validate(edit["timeline"])
+    materials = Path(project["materials_dir"])
+    for track in timeline.tracks:
+        for clip in track.clips:
+            if clip.source is not None:
+                _require_within(Path(clip.source), materials, must_exist=True)
+    return edit, project
+
+
+def _new_task(task_type: str, project_id: str, edit_id: str | None = None) -> dict:
+    """创建排队中的本地任务记录。
+
+    参数:
+        task_type: 任务业务类型。
+        project_id: 任务所属项目 ID。
+        edit_id: 任务关联的剪辑 ID；无关联剪辑时为空。
+
+    返回:
+        已持久化的任务记录。
+    """
+    task = {
+        "id": f"task_{uuid4().hex}",
+        "type": task_type,
+        "project_id": project_id,
+        "edit_id": edit_id,
+        "status": "queued",
+        "progress": 0,
+        "message": "任务已排队",
+        "cancel_requested": False,
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    return _write("tasks", task)
+
+
+def _finish_task(
+    task: dict, status: str, message: str, result: dict | None = None
+) -> dict:
+    """更新并持久化任务最终状态。
+
+    参数:
+        task: 待更新的任务记录。
+        status: 最终状态，通常为 completed 或 failed。
+        message: 面向用户的状态说明。
+        result: 可选的任务结果摘要。
+
+    返回:
+        已持久化的任务记录。
+    """
+    with _STATE_LOCK:
+        current = _read("tasks", task["id"])
+        # 外部命令无法安全中断时，完成后仍以取消结果收口，不能覆盖用户取消请求。
+        if current.get("cancel_requested"):
+            status, message, result = "cancelled", "任务已取消", None
+        current.update(
+            status=status,
+            progress=100
+            if status in {"completed", "cancelled"}
+            else current["progress"],
+            message=message,
+            result=result,
+            updated_at=_now(),
+        )
+        return _write("tasks", current)
+
+
+def _run_task(task_id: str, operation: Callable[[], tuple[str, dict | None]]) -> None:
+    """在后台线程执行任务并持久化最终状态。
+
+    参数:
+        task_id: 待执行任务 ID。
+        operation: 执行业务操作并返回完成消息和可选结果的函数。
+    """
+    with _STATE_LOCK:
+        task = _read("tasks", task_id)
+        if task.get("cancel_requested"):
+            _finish_task(task, "cancelled", "任务已取消")
+            return
+        task.update(status="running", message="任务执行中", updated_at=_now())
+        _write("tasks", task)
+    try:
+        message, result = operation()
+        _finish_task(task, "completed", message, result)
+    except Exception as error:
+        _finish_task(task, "failed", _safe_error_message(error))
+
+
+def _submit_task(task: dict, operation: Callable[[], tuple[str, dict | None]]) -> dict:
+    """提交后台任务并立即返回排队记录。
+
+    参数:
+        task: 已持久化的排队任务记录。
+        operation: 后台执行业务操作的函数。
+
+    返回:
+        提交时的排队任务记录。
+    """
+    _EXECUTOR.submit(_run_task, task["id"], operation)
+    return task
+
+
+@mcp.tool()
+def project_create(
+    name: str,
+    materials_dir: str,
+    output_dir: str,
+    finished_videos_dir: str | None = None,
+    allow_remote_visual_analysis: bool = False,
+) -> dict:
+    """创建本地视频项目并授权素材和输出目录。
+
+    参数:
+        name: 项目显示名称。
+        materials_dir: 用户授权读取的现有素材目录。
+        output_dir: 项目预览等产物的输出目录。
+        finished_videos_dir: 可选的只读历史成片授权目录。
+        allow_remote_visual_analysis: 是否授权历史成片执行远程视觉分析。
+
+    返回:
+        新建项目记录。
+
+    异常:
+        ValueError: 名称为空、素材目录或历史成片目录不存在时抛出。
+        OSError: 输出目录或项目记录无法创建时抛出。
+    """
+    if not name.strip():
+        raise ValueError("项目名称不能为空")
+    materials, output, finished_videos = _validate_project_directories(
+        Path(materials_dir),
+        Path(output_dir),
+        Path(finished_videos_dir) if finished_videos_dir else None,
+    )
+    if not materials.is_dir():
+        raise ValueError(f"素材目录不存在: {materials}")
+    if finished_videos is not None and not finished_videos.is_dir():
+        raise ValueError(f"历史成片目录不存在: {finished_videos}")
+    output.mkdir(parents=True, exist_ok=True)
+    project = {
+        "id": f"project_{uuid4().hex}",
+        "name": name.strip(),
+        "materials_dir": str(materials),
+        "output_dir": str(output),
+        "finished_videos_dir": str(finished_videos) if finished_videos else None,
+        "allow_remote_visual_analysis": allow_remote_visual_analysis,
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    _write(
+        "project_authorizations",
+        {
+            "id": project["id"],
+            "materials_dir": str(materials),
+            "output_dir": str(output),
+            "finished_videos_dir": project["finished_videos_dir"],
+            "allow_remote_visual_analysis": allow_remote_visual_analysis,
+        },
+    )
+    return _write("projects", project)
+
+
+@mcp.tool()
+def project_update(
+    project_id: str,
+    finished_videos_dir: str | None = None,
+    allow_remote_visual_analysis: bool | None = None,
+    clear_finished_videos_dir: bool = False,
+) -> dict:
+    """更新项目可变的历史成片授权设置。
+
+    参数:
+        project_id: 待更新项目 ID。
+        finished_videos_dir: 显式设置的新历史成片只读目录；不传时保持不变。
+        allow_remote_visual_analysis: 显式设置是否允许远程视觉分析；不传时保持不变。
+        clear_finished_videos_dir: 是否显式清除历史成片目录授权。
+
+    返回:
+        更新后的项目记录。
+
+    异常:
+        ValueError: 项目授权被篡改、目录不存在、参数冲突或未指定更新项时抛出。
+        OSError: 项目或授权记录无法读写时抛出。
+    """
+    project = _authorized_project(project_id)
+    if finished_videos_dir is not None and clear_finished_videos_dir:
+        raise ValueError("不能同时设置和清除历史成片目录")
+    if (
+        finished_videos_dir is None
+        and allow_remote_visual_analysis is None
+        and not clear_finished_videos_dir
+    ):
+        raise ValueError("未指定需要更新的项目设置")
+    if finished_videos_dir is not None:
+        finished_videos = Path(finished_videos_dir)
+        if not finished_videos.is_dir():
+            raise ValueError(f"历史成片目录不存在: {finished_videos}")
+        project["finished_videos_dir"] = str(finished_videos)
+    elif clear_finished_videos_dir:
+        project["finished_videos_dir"] = None
+    if allow_remote_visual_analysis is not None:
+        project["allow_remote_visual_analysis"] = allow_remote_visual_analysis
+    materials, output, finished_videos = _validate_project_directories(
+        Path(project["materials_dir"]),
+        Path(project["output_dir"]),
+        Path(project["finished_videos_dir"])
+        if project["finished_videos_dir"] is not None
+        else None,
+    )
+    project["materials_dir"] = str(materials)
+    project["output_dir"] = str(output)
+    project["finished_videos_dir"] = (
+        str(finished_videos) if finished_videos is not None else None
+    )
+    project["updated_at"] = _now()
+    authorization = {
+        "id": project_id,
+        "materials_dir": project["materials_dir"],
+        "output_dir": project["output_dir"],
+        "finished_videos_dir": project["finished_videos_dir"],
+        "allow_remote_visual_analysis": project["allow_remote_visual_analysis"],
+    }
+    with _STATE_LOCK:
+        _write("project_authorizations", authorization)
+        return _write("projects", project)
+
+
+@mcp.tool()
+def project_scan_materials(project_id: str) -> dict:
+    """提交扫描项目授权目录的后台任务。
+
+    参数:
+        project_id: 待扫描项目 ID。
+
+    返回:
+        已排队的扫描任务记录。
+
+    异常:
+        ValueError: 项目记录或目录授权被篡改时抛出。
+        OSError: 项目记录或任务记录无法读写时抛出。
+    """
+    _authorized_project(project_id)
+    task = _new_task("scan_materials", project_id)
+
+    def operation() -> tuple[str, dict]:
+        """扫描授权素材并持久化媒体索引。
+
+        返回:
+            完成消息和扫描结果摘要。
+        """
+        project = _authorized_project(project_id)
+        materials_dir = Path(project["materials_dir"])
+        # 解析符号链接后再次检查，避免授权目录内的链接指向外部文件。
+        paths = sorted(
+            _require_within(path, materials_dir, must_exist=True)
+            for path in materials_dir.rglob("*")
+            if path.is_file()
+            and path.suffix.lower() in MEDIA_EXTENSIONS
+            and path.resolve().is_relative_to(materials_dir)
+        )
+        materials, failures = [], []
+        for path in paths:
+            try:
+                relative_path = path.relative_to(materials_dir).as_posix()
+                material = probe_media(path).model_dump(mode="json")
+                material.update(
+                    id=_material_id(project_id, relative_path),
+                    relative_path=relative_path,
+                    mtime_ns=path.stat().st_mtime_ns,
+                )
+                materials.append(material)
+            except Exception as error:
+                failures.append({"path": str(path), "error": _safe_error_message(error)})
+        index = {
+            "id": project_id,
+            "materials": materials,
+            "failures": failures,
+            "updated_at": _now(),
+        }
+        _write("materials", index)
+        return (
+            f"扫描完成，共索引 {len(materials)} 个媒体文件",
+            {"count": len(materials), "failed": len(failures)},
+        )
+
+    return _submit_task(task, operation)
+
+
+@mcp.tool()
+def project_analyze_materials(
+    project_id: str,
+    force: bool = False,
+    enable_transcription: bool = True,
+    enable_vision: bool = True,
+) -> dict:
+    """提交项目视频素材分析后台任务。
+
+    参数:
+        project_id: 待分析项目 ID。
+        force: 是否忽略素材大小和修改时间并强制重建分析。
+        enable_transcription: 是否尝试执行已配置的语音转录能力。
+        enable_vision: 是否尝试执行已配置的关键帧视觉分析能力。
+
+    返回:
+        已排队的分析任务记录。
+
+    异常:
+        ValueError: 项目未扫描、项目记录或目录授权被篡改时抛出。
+        OSError: 项目、素材索引或任务记录无法读写时抛出。
+    """
+    _authorized_project(project_id)
+    _read("materials", project_id)
+    task = _new_task("analyze_materials", project_id)
+
+    def operation() -> tuple[str, dict]:
+        """分析项目视频素材并持久化片段和项目报告。
+
+        返回:
+            完成消息和分析报告摘要。
+        """
+        project = _authorized_project(project_id)
+        transcriber = _create_transcriber() if enable_transcription else None
+        visual_analyzer, visual_denial = (
+            _create_project_visual_analyzer(project)
+            if enable_vision
+            else (None, None)
+        )
+        materials_dir = Path(project["materials_dir"])
+        output_dir = Path(project["output_dir"])
+        analysis_dir = _require_within(output_dir / "analysis", output_dir)
+        analysis_dir.mkdir(parents=True, exist_ok=True)
+        index = _read("materials", project_id)
+        videos = [
+            item
+            for item in index["materials"]
+            if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
+            and any(stream["type"] == "video" for stream in item["streams"])
+        ]
+        analyzed = skipped = failed = 0
+        failures: list[dict[str, str]] = []
+        limitations: set[str] = {"尚无向量或模型语义片段检索"}
+        if enable_transcription and transcriber is None:
+            limitations.add("转录能力未配置")
+        if enable_vision and visual_analyzer is None:
+            limitations.add(visual_denial or "视觉分析能力未配置")
+        analysis_ids: list[str] = []
+        current_material_ids = {material["id"] for material in videos}
+        project_analysis_ids = {
+            record["material_id"]
+            for record in [
+                *_list_records("material_analyses"),
+                *_list_records("material_segments"),
+            ]
+            if record.get("project_id") == project_id
+        }
+        for removed_material_id in project_analysis_ids - current_material_ids:
+            _clear_material_analysis(
+                removed_material_id, analysis_dir, delete_analysis=True
+            )
+        for material in videos:
+            material_id = material["id"]
+            analysis_ids.append(material_id)
+            try:
+                source = _require_within(
+                    Path(material["path"]), materials_dir, must_exist=True
+                )
+                if not force:
+                    try:
+                        existing = MaterialAnalysis.model_validate(
+                            _read("material_analyses", material_id)
+                        )
+                    except ValueError:
+                        existing = None
+                    if (
+                        existing is not None
+                        and existing.status == MaterialAnalysisStatus.COMPLETED
+                        and existing.size_bytes == material["size_bytes"]
+                        and existing.mtime_ns == material["mtime_ns"]
+                        and (
+                            transcriber is None
+                            or any(
+                                state.capability == AnalysisCapability.TRANSCRIPTION
+                                and state.status == CapabilityStatus.AVAILABLE
+                                for state in existing.capabilities
+                            )
+                        )
+                        and (
+                            visual_analyzer is None
+                            or any(
+                                state.capability == AnalysisCapability.VISUAL_ANALYSIS
+                                and state.status == CapabilityStatus.AVAILABLE
+                                for state in existing.capabilities
+                            )
+                        )
+                    ):
+                        skipped += 1
+                        limitations.update(existing.limitations)
+                        if existing.failures:
+                            failures.append(
+                                {
+                                    "material_id": material_id,
+                                    "error": "; ".join(existing.failures),
+                                }
+                            )
+                        continue
+
+                # 重建前撤销旧片段，确保失败或边界变化后旧结果不会进入后续检索。
+                _clear_material_analysis(
+                    material_id, analysis_dir, delete_analysis=False
+                )
+                boundaries, shot_capability, material_limits = detect_video_segments(
+                    source, material["duration_ms"] or 0
+                )
+                if transcriber is None:
+                    material_limits.append(
+                        "转录能力未配置"
+                        if enable_transcription
+                        else "本次分析未启用转录能力"
+                    )
+                if visual_analyzer is None:
+                    material_limits.append(
+                        "视觉分析能力未配置"
+                        if enable_vision
+                        else "本次分析未启用视觉分析能力"
+                    )
+                segment_ids: list[str] = []
+                keyframe_failures: list[str] = []
+                optional_failures: list[str] = []
+                transcript_spans: list[TranscriptSpan] = []
+                if transcriber is None:
+                    transcription_capability = _unavailable_capability(
+                        AnalysisCapability.TRANSCRIPTION,
+                        enable_transcription,
+                        configured=False,
+                    )
+                else:
+                    try:
+                        transcript_spans = transcriber.transcribe(source)
+                        transcription_capability = AnalysisCapabilityState(
+                            capability=AnalysisCapability.TRANSCRIPTION,
+                            status=CapabilityStatus.AVAILABLE,
+                            detail=f"已完成素材级转录，共 {len(transcript_spans)} 个文本片段",
+                        )
+                    except CapabilityUnavailableError as error:
+                        safe_error = _safe_error_message(error)
+                        material_limits.append(safe_error)
+                        transcription_capability = AnalysisCapabilityState(
+                            capability=AnalysisCapability.TRANSCRIPTION,
+                            status=CapabilityStatus.UNAVAILABLE,
+                            detail=safe_error,
+                        )
+                    except Exception as error:
+                        message = f"转录失败: {_safe_error_message(error)}"
+                        optional_failures.append(message)
+                        transcription_capability = AnalysisCapabilityState(
+                            capability=AnalysisCapability.TRANSCRIPTION,
+                            status=CapabilityStatus.FAILED,
+                            detail=message,
+                        )
+
+                visual_failures: list[str] = []
+                visual_unavailable_reason = None
+                visual_successes = 0
+                for segment_index, (start_ms, end_ms, kind) in enumerate(boundaries):
+                    segment_id = stable_segment_id(
+                        material_id, segment_index, start_ms, end_ms
+                    )
+                    keyframe = _require_within(
+                        analysis_dir / material_id / f"{segment_id}.jpg", analysis_dir
+                    )
+                    visual_summary = None
+                    visual_confidence = None
+                    labels = []
+                    try:
+                        extracted = extract_keyframe(
+                            source, (start_ms + end_ms) // 2, keyframe
+                        )
+                        keyframe_path = str(
+                            _require_within(
+                                Path(extracted), analysis_dir, must_exist=True
+                            )
+                        )
+                        if (
+                            visual_analyzer is not None
+                            and visual_unavailable_reason is None
+                        ):
+                            try:
+                                observation = visual_analyzer.analyze_keyframe(
+                                    Path(keyframe_path).read_bytes()
+                                )
+                                visual_summary = observation.summary
+                                visual_confidence = observation.confidence
+                                labels = [
+                                    {
+                                        "name": tag.name,
+                                        "source": tag.source,
+                                        "confidence": tag.confidence,
+                                    }
+                                    for tag in observation.tags
+                                ]
+                                visual_successes += 1
+                            except CapabilityUnavailableError as error:
+                                visual_unavailable_reason = _safe_error_message(error)
+                            except Exception as error:
+                                visual_failures.append(
+                                    f"{segment_id}: 视觉分析失败: "
+                                    f"{_safe_error_message(error)}"
+                                )
+                    except Exception as error:
+                        keyframe.unlink(missing_ok=True)
+                        keyframe_path = None
+                        keyframe_failures.append(
+                            f"{segment_id}: {_safe_error_message(error)}"
+                        )
+                    segment = MaterialSegment(
+                        id=segment_id,
+                        project_id=project_id,
+                        material_id=material_id,
+                        index=segment_index,
+                        kind=kind,
+                        start_ms=start_ms,
+                        end_ms=end_ms,
+                        keyframe_path=keyframe_path,
+                        transcript=_segment_transcript(
+                            transcript_spans, start_ms, end_ms
+                        ),
+                        visual_summary=visual_summary,
+                        visual_confidence=visual_confidence,
+                        labels=labels,
+                    )
+                    _write("material_segments", segment.model_dump(mode="json"))
+                    segment_ids.append(segment_id)
+
+                keyframe_capability = AnalysisCapabilityState(
+                    capability=AnalysisCapability.KEYFRAME_EXTRACTION,
+                    status=(
+                        CapabilityStatus.FAILED
+                        if keyframe_failures
+                        else CapabilityStatus.AVAILABLE
+                    ),
+                    detail=(
+                        f"{len(keyframe_failures)} 个片段关键帧抽取失败"
+                        if keyframe_failures
+                        else "已在每个片段中点抽取关键帧"
+                    ),
+                )
+                if visual_analyzer is None:
+                    visual_capability = _unavailable_capability(
+                        AnalysisCapability.VISUAL_ANALYSIS,
+                        enable_vision,
+                        configured=False,
+                        detail=visual_denial,
+                    )
+                elif visual_unavailable_reason is not None:
+                    material_limits.append(visual_unavailable_reason)
+                    visual_capability = AnalysisCapabilityState(
+                        capability=AnalysisCapability.VISUAL_ANALYSIS,
+                        status=CapabilityStatus.UNAVAILABLE,
+                        detail=visual_unavailable_reason,
+                    )
+                elif visual_failures or not visual_successes:
+                    detail = (
+                        f"{len(visual_failures)} 个片段视觉分析失败"
+                        if visual_failures
+                        else "没有成功关键帧可供视觉分析"
+                    )
+                    visual_capability = AnalysisCapabilityState(
+                        capability=AnalysisCapability.VISUAL_ANALYSIS,
+                        status=CapabilityStatus.FAILED,
+                        detail=detail,
+                    )
+                    if not visual_failures:
+                        visual_failures.append(detail)
+                else:
+                    visual_capability = AnalysisCapabilityState(
+                        capability=AnalysisCapability.VISUAL_ANALYSIS,
+                        status=CapabilityStatus.AVAILABLE,
+                        detail=f"已分析 {visual_successes} 个成功关键帧",
+                    )
+                optional_failures.extend(visual_failures)
+                all_failures = [*keyframe_failures, *optional_failures]
+                analysis = MaterialAnalysis(
+                    id=material_id,
+                    project_id=project_id,
+                    material_id=material_id,
+                    relative_path=material["relative_path"],
+                    size_bytes=material["size_bytes"],
+                    mtime_ns=material["mtime_ns"],
+                    status=(
+                        MaterialAnalysisStatus.PARTIAL
+                        if all_failures
+                        else MaterialAnalysisStatus.COMPLETED
+                    ),
+                    capabilities=[
+                        shot_capability,
+                        keyframe_capability,
+                        transcription_capability,
+                        visual_capability,
+                        _retrieval_capability(),
+                    ],
+                    segment_ids=segment_ids,
+                    limitations=material_limits,
+                    failures=all_failures,
+                    analyzed_at=_now(),
+                )
+                _write("material_analyses", analysis.model_dump(mode="json"))
+                limitations.update(material_limits)
+                if keyframe_failures:
+                    limitations.add("部分片段未能抽取关键帧")
+                if all_failures:
+                    failures.append(
+                        {"material_id": material_id, "error": "; ".join(all_failures)}
+                    )
+                analyzed += 1
+            except Exception as error:
+                message = _safe_error_message(error)
+                failed += 1
+                failures.append({"material_id": material_id, "error": message})
+                _clear_material_analysis(
+                    material_id, analysis_dir, delete_analysis=False
+                )
+                failed_analysis = MaterialAnalysis(
+                    id=material_id,
+                    project_id=project_id,
+                    material_id=material_id,
+                    relative_path=material["relative_path"],
+                    size_bytes=material["size_bytes"],
+                    mtime_ns=material["mtime_ns"],
+                    status=MaterialAnalysisStatus.FAILED,
+                    capabilities=[
+                        AnalysisCapabilityState(
+                            capability=AnalysisCapability.SHOT_DETECTION,
+                            status=CapabilityStatus.FAILED,
+                            detail=message,
+                        ),
+                        AnalysisCapabilityState(
+                            capability=AnalysisCapability.KEYFRAME_EXTRACTION,
+                            status=CapabilityStatus.FAILED,
+                            detail="素材基础分析失败，未抽取关键帧",
+                        ),
+                        _unavailable_capability(
+                            AnalysisCapability.TRANSCRIPTION,
+                            enable_transcription,
+                            configured=transcriber is not None,
+                        ),
+                        _unavailable_capability(
+                            AnalysisCapability.VISUAL_ANALYSIS,
+                            enable_vision,
+                            configured=visual_analyzer is not None,
+                            detail=visual_denial,
+                        ),
+                        _retrieval_capability(),
+                    ],
+                    segment_ids=[],
+                    failures=[message],
+                    analyzed_at=_now(),
+                )
+                _write("material_analyses", failed_analysis.model_dump(mode="json"))
+
+        report = AnalysisReport(
+            id=project_id,
+            project_id=project_id,
+            total=len(videos),
+            analyzed=analyzed,
+            skipped=skipped,
+            failed=failed,
+            material_analysis_ids=analysis_ids,
+            failures=failures,
+            limitations=sorted(limitations),
+            updated_at=_now(),
+        )
+        _write("analysis_reports", report.model_dump(mode="json"))
+        return (
+            f"分析完成，处理 {analyzed} 个，跳过 {skipped} 个，失败 {failed} 个",
+            report.model_dump(mode="json"),
+        )
+
+    return _submit_task(task, operation)
+
+
+@mcp.tool()
+def project_get_analysis_report(project_id: str) -> dict:
+    """读取项目最近一次素材分析报告。
+
+    参数:
+        project_id: 待读取分析报告的项目 ID。
+
+    返回:
+        项目最近一次基础分析报告。
+
+    异常:
+        ValueError: 项目、授权或分析报告不存在时抛出。
+        OSError: 项目或分析报告无法读取时抛出。
+    """
+    _authorized_project(project_id)
+    return AnalysisReport.model_validate(
+        _read("analysis_reports", project_id)
+    ).model_dump(mode="json")
+
+
+@mcp.tool()
+def project_analyze_finished_videos(project_id: str, content_type: str) -> dict:
+    """提交授权历史成片目录的确定性指标分析任务。
+
+    参数:
+        project_id: 待分析项目 ID。
+        content_type: 本批历史成片所属内容类型。
+
+    返回:
+        已排队的历史成片分析任务记录。
+
+    异常:
+        ValueError: 内容类型为空、项目授权被篡改或未授权历史成片目录时抛出。
+        OSError: 项目或任务记录无法读写时抛出。
+    """
+    project = _authorized_project(project_id)
+    if not content_type.strip():
+        raise ValueError("内容类型不能为空")
+    if project["finished_videos_dir"] is None:
+        raise ValueError("项目未授权历史成片目录")
+    _require_within(
+        Path(project["finished_videos_dir"]),
+        Path(project["finished_videos_dir"]),
+        must_exist=True,
+    )
+    task = _new_task("analyze_finished_videos", project_id)
+
+    def operation() -> tuple[str, dict]:
+        """扫描历史成片并持久化可信确定性指标与报告。
+
+        返回:
+            完成消息和历史成片分析报告。
+        """
+        current = _authorized_project(project_id)
+        finished_dir_value = current["finished_videos_dir"]
+        if finished_dir_value is None:
+            raise ValueError("项目历史成片目录授权已被清除")
+        finished_dir = Path(finished_dir_value)
+        _require_within(finished_dir, finished_dir, must_exist=True)
+        paths = sorted(
+            _require_within(path, finished_dir, must_exist=True)
+            for path in finished_dir.rglob("*")
+            if path.is_file()
+            and path.suffix.lower() in VIDEO_EXTENSIONS
+            and path.resolve().is_relative_to(finished_dir.resolve())
+        )
+        metrics = []
+        failures: list[dict[str, str]] = []
+        limitations: set[str] = {
+            "本次仅执行 FFprobe 与 PySceneDetect 确定性分析，未调用远程视觉分析"
+        }
+        for path in paths:
+            relative_path = path.relative_to(finished_dir.resolve()).as_posix()
+            video_id = stable_finished_video_id(project_id, relative_path)
+            try:
+                media = probe_media(path)
+                boundaries, capability, video_limitations = detect_video_segments(
+                    path, media.duration_ms or 0
+                )
+                limitations.update(video_limitations)
+                metric = build_finished_video_metrics(
+                    video_id, content_type, media, boundaries, capability
+                )
+                _write(
+                    "finished_video_metrics",
+                    {
+                        "id": video_id,
+                        "project_id": project_id,
+                        "relative_path": relative_path,
+                        **metric.model_dump(mode="json"),
+                    },
+                )
+                metrics.append(metric)
+            except Exception as error:
+                safe_error = _safe_error_message(error)
+                failures.append(
+                    {
+                        "video_id": video_id,
+                        "relative_path": relative_path,
+                        "error": safe_error,
+                    }
+                )
+                if "镜头检测" in safe_error or "PySceneDetect" in safe_error:
+                    limitations.add(safe_error)
+
+        report = FinishedVideoReport(
+            id=project_id,
+            project_id=project_id,
+            content_type=content_type.strip(),
+            total=len(paths),
+            analyzed=len(metrics),
+            failed=len(failures),
+            metrics=metrics,
+            failures=failures,
+            limitations=sorted(limitations),
+            updated_at=_now(),
+        )
+        payload = report.model_dump(mode="json")
+        _write("finished_video_reports", payload)
+        return (
+            f"历史成片分析完成，生成 {len(metrics)} 条可信指标，失败 {len(failures)} 个",
+            payload,
+        )
+
+    return _submit_task(task, operation)
+
+
+@mcp.tool()
+def project_get_finished_video_report(project_id: str) -> dict:
+    """读取项目最近一次历史成片确定性分析报告。
+
+    参数:
+        project_id: 待读取历史成片报告的项目 ID。
+
+    返回:
+        当前项目最近一次历史成片分析报告。
+
+    异常:
+        ValueError: 项目、授权、报告归属或指标记录被篡改时抛出。
+        OSError: 项目或报告无法读取时抛出。
+    """
+    _authorized_project(project_id)
+    report = FinishedVideoReport.model_validate(
+        _read("finished_video_reports", project_id)
+    )
+    if report.id != project_id or report.project_id != project_id:
+        raise ValueError(f"历史成片分析报告归属已被篡改: {project_id}")
+    for metric in report.metrics:
+        stored = _read("finished_video_metrics", metric.video_id)
+        relative_path = stored.get("relative_path")
+        expected = metric.model_dump(mode="json")
+        if (
+            stored.get("id") != metric.video_id
+            or stored.get("project_id") != project_id
+            or not isinstance(relative_path, str)
+            or stable_finished_video_id(project_id, relative_path) != metric.video_id
+            or any(stored.get(key) != value for key, value in expected.items())
+        ):
+            raise ValueError(f"历史成片指标记录已被篡改: {metric.video_id}")
+    return report.model_dump(mode="json")
+
+
+@mcp.tool()
+def project_learn_style(
+    project_id: str, content_type: str, profile_id: str = "default"
+) -> dict:
+    """从当前项目可信历史成片指标学习并持久化新画像版本。
+
+    参数:
+        project_id: 待学习风格的项目 ID。
+        content_type: 需要隔离学习的内容类型。
+        profile_id: 项目内稳定画像 ID。
+
+    返回:
+        新建且不可变的风格画像版本。
+
+    异常:
+        ValueError: 参数为空、项目或指标被篡改、没有指标或画像冲突时抛出。
+    """
+    _authorized_project(project_id)
+    content_type, profile_id = content_type.strip(), profile_id.strip()
+    if not content_type or not profile_id:
+        raise ValueError("内容类型和画像 ID 不能为空")
+    pointer_id = _style_pointer_id(project_id, profile_id)
+    pointers = [
+        item for item in _list_records("style_profiles") if item.get("id") == pointer_id
+    ]
+    version = 1
+    if pointers:
+        pointer = _style_pointer(project_id, profile_id)
+        if pointer.get("content_type") != content_type:
+            raise ValueError("同一画像 ID 不能混用不同内容类型")
+        current = _style_version(project_id, profile_id, pointer["current_version_id"])
+        if current.version != pointer[
+            "current_version"
+        ] or current.content_type != pointer.get("content_type"):
+            raise ValueError(f"风格画像当前指针已被篡改: {profile_id}")
+        version = current.version + 1
+    profile = learn_style_profile(
+        project_id,
+        content_type,
+        _finished_metrics(project_id, content_type),
+        profile_id,
+        version,
+    )
+    return _persist_style_profile(profile)
+
+
+@mcp.tool()
+def style_get(
+    project_id: str, profile_id: str = "default", version: int | None = None
+) -> dict:
+    """读取当前项目指定或当前风格画像版本。
+
+    参数:
+        project_id: 画像所属项目 ID。
+        profile_id: 项目内稳定画像 ID。
+        version: 可选的指定版本号；省略时读取当前版本。
+
+    返回:
+        通过归属和证据校验的不可变画像版本。
+
+    异常:
+        ValueError: 项目、指针、版本或证据不存在或被篡改时抛出。
+    """
+    _authorized_project(project_id)
+    profile_id = profile_id.strip()
+    if not profile_id:
+        raise ValueError("画像 ID 不能为空")
+    if version is not None:
+        profile = _style_version_by_number(project_id, profile_id, version)
+    else:
+        pointer = _style_pointer(project_id, profile_id)
+        profile = _style_version(project_id, profile_id, pointer["current_version_id"])
+        if profile.version != pointer[
+            "current_version"
+        ] or profile.content_type != pointer.get("content_type"):
+            raise ValueError(f"风格画像当前指针已被篡改: {profile_id}")
+    return profile.model_dump(mode="json")
+
+
+@mcp.tool()
+def style_list(project_id: str) -> dict:
+    """列出当前项目全部风格画像的当前版本摘要。
+
+    参数:
+        project_id: 待列出画像的项目 ID。
+
+    返回:
+        仅包含当前项目画像摘要的字典。
+
+    异常:
+        ValueError: 项目、画像指针或当前版本被篡改时抛出。
+    """
+    _authorized_project(project_id)
+    profiles = []
+    for pointer in _list_records("style_profiles"):
+        if pointer.get("project_id") != project_id:
+            continue
+        profile_id = pointer.get("profile_id")
+        if not isinstance(profile_id, str):
+            raise ValueError("风格画像当前指针已被篡改")
+        trusted = _style_pointer(project_id, profile_id)
+        profile = _style_version(project_id, profile_id, trusted["current_version_id"])
+        if profile.version != trusted[
+            "current_version"
+        ] or profile.content_type != trusted.get("content_type"):
+            raise ValueError(f"风格画像当前指针已被篡改: {profile_id}")
+        profiles.append(
+            {
+                "profile_id": profile.profile_id,
+                "content_type": profile.content_type,
+                "current_version": profile.version,
+                "current_version_id": profile.id,
+                "source_video_count": len(profile.source_video_ids),
+            }
+        )
+    return {
+        "project_id": project_id,
+        "profiles": sorted(profiles, key=lambda item: item["profile_id"]),
+    }
+
+
+@mcp.tool()
+def style_revise(
+    project_id: str,
+    profile_id: str,
+    dimension: str,
+    value: dict | None = None,
+    disabled: bool = False,
+) -> dict:
+    """基于当前画像创建用户修订的不可变新版本。
+
+    参数:
+        project_id: 画像所属项目 ID。
+        profile_id: 项目内稳定画像 ID。
+        dimension: 待修订的已知风格维度。
+        value: 可选的新规则结构化值。
+        disabled: 是否禁用指定规则。
+
+    返回:
+        新建且成为当前版本的修订画像。
+
+    异常:
+        ValueError: 项目、画像、维度或修订参数无效，或记录被篡改时抛出。
+    """
+    _authorized_project(project_id)
+    profile_id = profile_id.strip()
+    if not profile_id:
+        raise ValueError("画像 ID 不能为空")
+    try:
+        trusted_dimension = StyleDimension(dimension)
+    except ValueError as error:
+        raise ValueError(f"未知风格维度: {dimension}") from error
+    pointer = _style_pointer(project_id, profile_id)
+    current = _style_version(project_id, profile_id, pointer["current_version_id"])
+    if current.version != pointer[
+        "current_version"
+    ] or current.content_type != pointer.get("content_type"):
+        raise ValueError(f"风格画像当前指针已被篡改: {profile_id}")
+    return _persist_style_profile(
+        revise_style_profile(current, trusted_dimension, value=value, disabled=disabled)
+    )
+
+
+@mcp.tool()
+def material_search(project_id: str, query: str, limit: int = 20) -> dict:
+    """在当前项目的可信素材片段中执行关键词检索。
+
+    参数:
+        project_id: 待检索素材所属项目 ID。
+        query: 用户的自然语言检索需求。
+        limit: 最多返回的片段数量。
+
+    返回:
+        仅包含安全片段字段、检索证据和能力限制说明的结果。
+
+    异常:
+        ValueError: 项目、素材索引或片段记录被篡改，或返回数量无效时抛出。
+        OSError: 项目、素材索引或片段记录无法读取时抛出。
+    """
+    project = _authorized_project(project_id)
+    if limit <= 0:
+        raise ValueError("limit 必须大于零")
+    material_index = _read("materials", project_id)
+    if material_index.get("id") != project_id:
+        raise ValueError(f"素材索引归属已被篡改: {project_id}")
+
+    materials_dir = Path(project["materials_dir"])
+    materials: dict[str, dict] = {}
+    for material in material_index.get("materials", []):
+        material_id = material.get("id")
+        relative_path = material.get("relative_path")
+        duration_ms = material.get("duration_ms")
+        if (
+            not isinstance(material_id, str)
+            or material_id in materials
+            or not isinstance(relative_path, str)
+            or not isinstance(duration_ms, int)
+            or duration_ms < 0
+        ):
+            raise ValueError(f"素材索引记录已被篡改: {project_id}")
+        source = _require_within(
+            Path(material.get("path", "")), materials_dir, must_exist=True
+        )
+        expected_source = _require_within(materials_dir / relative_path, materials_dir)
+        if source != expected_source or material_id != _material_id(
+            project_id, relative_path
+        ):
+            raise ValueError(f"素材索引记录已被篡改: {material_id}")
+        materials[material_id] = material
+
+    segments = _trusted_project_segments(project_id, list(materials.values()))
+
+    limitation = "当前仅支持基于转录、视觉摘要、标签和素材相对路径的确定性关键词检索"
+    ranked = search_segments(
+        segments,
+        {
+            material_id: material["relative_path"]
+            for material_id, material in materials.items()
+        },
+        query,
+    )
+    results = [
+        {
+            "segment_id": item["segment"]["id"],
+            "material_id": item["segment"]["material_id"],
+            "relative_path": materials[item["segment"]["material_id"]]["relative_path"],
+            "start_ms": item["segment"]["start_ms"],
+            "end_ms": item["segment"]["end_ms"],
+            "score": item["score"],
+            "selection_reason": item["selection_reason"],
+            "matched_keywords": item["matched_keywords"],
+        }
+        for item in ranked[:limit]
+    ]
+    if not results:
+        limitation += "；当前项目没有可检索的素材片段"
+    return {"results": results, "limitation": limitation}
+
+
+def _trusted_project_segments(project_id: str, materials: list[dict]) -> list[dict]:
+    """读取并校验当前项目可用于检索或创建剪辑的可信片段。
+
+    参数:
+        project_id: 当前项目 ID。
+        materials: 当前项目素材索引中的可信素材记录。
+
+    返回:
+        通过项目归属、素材归属、稳定 ID 和时间边界校验的片段记录。
+
+    异常:
+        ValueError: 当前项目片段记录被篡改或引用无效素材时抛出。
+    """
+    material_by_id = {material["id"]: material for material in materials}
+    trusted = []
+    for record in _list_records("material_segments"):
+        # 跨项目片段不是当前项目的可信输入，必须直接隔离。
+        if record.get("project_id") != project_id:
+            continue
+        try:
+            segment = MaterialSegment.model_validate(record)
+        except ValueError as error:
+            raise ValueError(f"当前项目片段记录已被篡改: {record.get('id')}") from error
+        material = material_by_id.get(segment.material_id)
+        duration_ms = material.get("duration_ms") if material else None
+        expected_id = stable_segment_id(
+            segment.material_id, segment.index, segment.start_ms, segment.end_ms
+        )
+        if (
+            material is None
+            or segment.id != expected_id
+            or not isinstance(duration_ms, int)
+            or segment.end_ms > duration_ms
+        ):
+            raise ValueError(f"当前项目片段记录已被篡改: {segment.id}")
+        trusted.append(segment.model_dump(mode="json"))
+    return trusted
+
+
+@mcp.tool()
+def edit_create(
+    project_id: str,
+    requirement: str,
+    max_clip_duration_ms: int = 5000,
+    style_id: str | None = None,
+    style_version: int | None = None,
+) -> dict:
+    """根据需求感知选材结果建立确定性的基础粗剪时间线。
+
+    参数:
+        project_id: 剪辑所属项目 ID。
+        requirement: 用户的自然语言剪辑需求，用于对素材进行语义或关键词排序。
+        max_clip_duration_ms: 每个视频片段采用的最大时长，单位为毫秒。
+        style_id: 可选的当前项目风格画像 ID。
+        style_version: 可选的不可变风格画像版本号，仅能与 style_id 同时指定。
+
+    返回:
+        新建剪辑记录及其时间线。
+
+    异常:
+        ValueError: 项目未扫描、素材或画像越权、记录被篡改、无可用视频或参数无效时抛出。
+        OSError: 项目、素材索引或剪辑记录无法读写时抛出。
+    """
+    project = _authorized_project(project_id)
+    if max_clip_duration_ms <= 0:
+        raise ValueError("max_clip_duration_ms 必须大于零")
+    if style_id is None and style_version is not None:
+        raise ValueError("style_version 只能与 style_id 同时指定")
+    material_index = _read("materials", project_id)
+    if material_index.get("id") != project_id:
+        raise ValueError(f"素材索引项目归属已被篡改: {project_id}")
+    videos = [
+        item
+        for item in material_index["materials"]
+        if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
+        and any(stream["type"] == "video" for stream in item["streams"])
+    ]
+    if not videos:
+        raise ValueError("项目中没有可用视频素材")
+    materials_dir = Path(project["materials_dir"])
+    material_by_id, relative_paths = {}, {}
+    for material in videos:
+        source = _require_within(Path(material["path"]), materials_dir, must_exist=True)
+        relative_path = source.relative_to(materials_dir.resolve()).as_posix()
+        material_id = material.get("id")
+        if (
+            not isinstance(material_id, str)
+            or material_id in material_by_id
+            or material.get("relative_path") != relative_path
+            or material_id != _material_id(project_id, relative_path)
+        ):
+            raise ValueError(f"素材索引记录已被篡改: {material_id}")
+        material_by_id[material_id] = material
+        relative_paths[material_id] = relative_path
+    segments = _trusted_project_segments(project_id, videos)
+    clips, evidence, start = [], [], 0
+    if segments:
+        selections = search_segments(segments, relative_paths, requirement)
+        selection_method = "segment_search"
+        fallback_reason = None
+        limitations = ["使用当前项目可信 material_segments 进行片段检索排序"]
+    else:
+        try:
+            gateway, model_denial = _create_model_gateway()
+            selection = select_materials_with_fallback(videos, requirement, gateway)
+            if model_denial is not None:
+                selection["fallback_reason"] = model_denial
+        except Exception as error:
+            selection = select_materials_with_fallback(videos, requirement, None)
+            selection["fallback_reason"] = (
+                f"{type(error).__name__}: {_safe_error_message(error)}"
+            )
+        selections = selection["selections"]
+        selection_method = selection["selection_method"]
+        fallback_reason = selection["fallback_reason"]
+        limitations = ["当前项目无可信 material_segments，降级为整素材选材"]
+
+    first_material_id = (
+        selections[0]["segment"]["material_id"]
+        if segments
+        else selections[0]["material"]["id"]
+    )
+    first_video_stream = next(
+        stream
+        for stream in material_by_id[first_material_id]["streams"]
+        if stream["type"] == "video"
+    )
+    width, height = (
+        first_video_stream.get("width") or 1920,
+        first_video_stream.get("height") or 1080,
+    )
+    available_durations = [
+        (
+            selected["segment"]["end_ms"] - selected["segment"]["start_ms"]
+            if selected.get("segment")
+            else selected["material"]["duration_ms"]
+        )
+        for selected in selections
+    ]
+    profile = None
+    if style_id is not None:
+        if style_version is None:
+            pointer = _style_pointer(project_id, style_id)
+            profile = _style_version(
+                project_id, style_id, pointer["current_version_id"]
+            )
+            if profile.version != pointer[
+                "current_version"
+            ] or profile.content_type != pointer.get("content_type"):
+                raise ValueError(f"风格画像当前指针已被篡改: {style_id}")
+        else:
+            profile = _style_version_by_number(project_id, style_id, style_version)
+    plan = (
+        apply_style_profile(
+            profile,
+            width,
+            height,
+            max_clip_duration_ms,
+            candidate_clip_count=len(selections),
+            candidate_total_duration_ms=sum(available_durations),
+        )
+        if profile
+        else None
+    )
+    if plan:
+        width, height = plan.canvas_width, plan.canvas_height
+
+    for selected, available_duration in zip(selections, available_durations):
+        if available_duration <= 0:
+            continue
+        segment = selected.get("segment")
+        material = (
+            material_by_id[segment["material_id"]] if segment else selected["material"]
+        )
+        material_id = material["id"]
+        source = _require_within(Path(material["path"]), materials_dir, must_exist=True)
+        source_start_ms = segment["start_ms"] if segment else 0
+        planned_duration = (
+            plan.opening_clip_duration_ms
+            if plan and start < 3000
+            else plan.regular_clip_duration_ms
+            if plan
+            else max_clip_duration_ms
+        )
+        remaining = (
+            plan.target_duration_ms - start
+            if plan and plan.target_duration_ms is not None
+            else None
+        )
+        if remaining is not None and remaining <= 0:
+            break
+        duration = min(
+            available_duration,
+            planned_duration,
+            remaining if remaining is not None else planned_duration,
+        )
+        index = len(clips)
+        clips.append(
+            Clip(
+                id=f"clip-{index + 1}",
+                source=source,
+                source_start_ms=source_start_ms,
+                timeline_start_ms=start,
+                duration_ms=duration,
+            )
+        )
+        start += duration
+        item_evidence = {
+            "candidate_type": "segment" if segment else "material",
+            "material_id": material_id,
+            "relative_path": relative_paths[material_id],
+            "score": selected["score"],
+            "selection_reason": selected["selection_reason"],
+            "matched_keywords": selected["matched_keywords"],
+        }
+        if segment:
+            item_evidence.update(
+                segment_id=segment["id"],
+                start_ms=segment["start_ms"],
+                end_ms=segment["end_ms"],
+            )
+        elif "candidate_id" in selected:
+            item_evidence["candidate_id"] = selected["candidate_id"]
+        evidence.append(item_evidence)
+    timeline = Timeline(
+        id=f"timeline_{uuid4().hex}",
+        canvas=Canvas(width=width, height=height, fps=30),
+        tracks=[Track(id="video-main", type=TrackType.VIDEO, clips=clips)],
+    )
+    edit = {
+        "id": f"edit_{uuid4().hex}",
+        "project_id": project_id,
+        "requirement": requirement,
+        "selection_method": selection_method,
+        "fallback_reason": fallback_reason,
+        "selection_evidence": evidence,
+        "limitations": limitations,
+        "style_application": (
+            {
+                "profile_id": profile.profile_id,
+                "version": profile.version,
+                "version_id": profile.id,
+                "applied_rules": [
+                    item.model_dump(mode="json") for item in plan.applied_rules
+                ],
+                "skipped_rules": [
+                    item.model_dump(mode="json") for item in plan.skipped_rules
+                ],
+                "plan": plan.model_dump(mode="json"),
+            }
+            if profile and plan
+            else None
+        ),
+        "timeline": timeline.model_dump(mode="json"),
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    _write("edit_authorizations", {"id": edit["id"], "project_id": project_id})
+    return _write("edits", edit)
+
+
+@mcp.tool()
+def edit_render_preview(edit_id: str) -> dict:
+    """提交渲染指定剪辑 FFmpeg 预览的后台任务。
+
+    参数:
+        edit_id: 待渲染剪辑 ID。
+
+    返回:
+        已排队的预览渲染任务记录。
+
+    异常:
+        ValueError: 剪辑归属、素材引用或项目目录授权被篡改时抛出。
+        OSError: 项目、剪辑或任务记录无法读写时抛出。
+    """
+    edit, _ = _authorized_edit(edit_id)
+    task = _new_task("render_preview", edit["project_id"], edit_id)
+
+    def operation() -> tuple[str, dict]:
+        """渲染预览并校验产物仍位于授权输出目录。
+
+        返回:
+            完成消息和预览输出摘要。
+        """
+        current_edit, project = _authorized_edit(edit_id)
+        output_dir = Path(project["output_dir"])
+        output = _require_within(output_dir / f"{edit_id}-preview.mp4", output_dir)
+        rendered = render_preview(
+            Timeline.model_validate(current_edit["timeline"]), output
+        )
+        rendered = _require_within(Path(rendered), output_dir)
+        return "预览渲染完成", {"output": str(rendered)}
+
+    return _submit_task(task, operation)
+
+
+@mcp.tool()
+def task_get_status(task_id: str) -> dict:
+    """查询本地任务状态。
+
+    参数:
+        task_id: 待查询任务 ID。
+
+    返回:
+        持久化的任务记录。
+
+    异常:
+        ValueError: 任务不存在时抛出。
+    """
+    return _read("tasks", task_id)
+
+
+mcp.tool()(edit_export_jianying)
+
+
+@mcp.tool()
+def task_cancel(task_id: str) -> dict:
+    """请求取消本地异步任务。
+
+    参数:
+        task_id: 待取消任务 ID。
+
+    返回:
+        已持久化取消请求的任务记录；最终状态任务保持不变。
+
+    异常:
+        ValueError: 任务不存在时抛出。
+        OSError: 任务记录无法读写时抛出。
+    """
+    with _STATE_LOCK:
+        task = _read("tasks", task_id)
+        if task["status"] in {"completed", "failed", "cancelled", "interrupted"}:
+            return task
+        task.update(
+            status="cancel_requested",
+            cancel_requested=True,
+            message="已请求取消，等待当前操作结束",
+            updated_at=_now(),
+        )
+        return _write("tasks", task)
+
+
+def main() -> None:
+    """通过标准输入输出启动 Video Agent MCP Server。"""
+    mcp.run(transport="stdio")

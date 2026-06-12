@@ -1,0 +1,38 @@
+{
+  "version": "1.0",
+  "id": "demo-edit",
+  "canvas": {
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "tracks": [
+    {
+      "id": "video-main",
+      "type": "video",
+      "clips": [
+        {
+          "id": "clip-001",
+          "source": "D:/materials/travel-01.mp4",
+          "source_start_ms": 12500,
+          "source_duration_ms": 4200,
+          "timeline_start_ms": 0,
+          "duration_ms": 4200,
+          "volume": 0.8
+        }
+      ]
+    },
+    {
+      "id": "subtitle-main",
+      "type": "subtitle",
+      "clips": [
+        {
+          "id": "subtitle-001",
+          "text": "今天带你看看这里",
+          "timeline_start_ms": 500,
+          "duration_ms": 2500
+        }
+      ]
+    }
+  ]
+}

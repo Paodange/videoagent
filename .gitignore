@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.video-agent-data/
+*.py[cod]
+dist/
+build/
+*.egg-info/
+.env
+output/
+diagnostics/
+backups/
