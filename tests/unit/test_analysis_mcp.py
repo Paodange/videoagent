@@ -507,7 +507,7 @@ def test_analyze_integrates_transcription_and_isolates_visual_segment_failure(
         calls = 0
 
         def analyze_keyframe(
-            self, keyframe: bytes | str, media_type: str = "image/jpeg"
+            self, keyframe: bytes | str | list[bytes], media_type: str = "image/jpeg"
         ) -> VisualObservation:
             """返回首帧观察并让第二帧失败。
 

@@ -1414,7 +1414,7 @@ def project_analyze_materials(
                     detail=(
                         f"{len(keyframe_failures)} 个片段关键帧抽取失败"
                         if keyframe_failures
-                        else "已在每个片段中点抽取关键帧"
+                        else "已为每个片段抽取关键帧（长片段多帧采样）"
                     ),
                 )
                 if visual_analyzer is None:
