@@ -63,7 +63,7 @@ def doctor(
         typer.echo(f"SQLite data writable: {'yes' if report['sqlite_data']['writable'] else 'no'}")
         typer.echo(f"Ready: {'yes' if report['ready'] else 'no'}")
     if setup:
-        exe_dir = Path(sys.argv[0]).parent.resolve()
+        exe_dir = Path(sys.executable).parent.resolve()
         appdata = Path(os.environ.get("APPDATA", "") or str(Path.home()))
         typer.echo(generate_setup_config(exe_dir, appdata))
     if not report["ready"]:
