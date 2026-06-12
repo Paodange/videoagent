@@ -72,6 +72,7 @@ def test_export_jianying_creates_safe_package_task(tmp_path: Path, monkeypatch) 
         monkeypatch: pytest 提供的运行时替换工具。
     """
     project, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _modern_version_info())
     monkeypatch.setattr(jianying_tools, "prepare_import_package", _fake_prepare)
 
     task = jianying_tools.edit_export_jianying(edit["id"], "目标草稿")
@@ -110,6 +111,7 @@ def test_export_jianying_existing_package_fails_without_overwrite(tmp_path: Path
         monkeypatch: pytest 提供的运行时替换工具。
     """
     project, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _modern_version_info())
     package = Path(project["output_dir"]) / f"{edit['id']}-jianying"
     package.mkdir()
     marker = package / "keep.txt"
@@ -147,3 +149,95 @@ def test_server_registers_jianying_export_tool() -> None:
     tools = asyncio.run(server.mcp.list_tools())
 
     assert "edit_export_jianying" in {tool.name for tool in tools}
+
+
+from video_agent.adapters.jianying.version import JianyingVersionInfo
+from video_agent.adapters.jianying.direct_draft import DirectDraftWriter
+
+
+def _legacy_version_info() -> JianyingVersionInfo:
+    return JianyingVersionInfo(
+        version=(5, 9, 0),
+        encrypted_drafts=False,
+        detection_method="executable",
+        executable_path=None,
+    )
+
+
+def _modern_version_info() -> JianyingVersionInfo:
+    return JianyingVersionInfo(
+        version=(10, 7, 0),
+        encrypted_drafts=True,
+        detection_method="executable",
+        executable_path=None,
+    )
+
+
+def test_export_jianying_uses_direct_write_for_legacy_version(tmp_path: Path, monkeypatch) -> None:
+    """旧版剪映路径应返回 strategy=direct_write 且 confirmation_required=False。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    project, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _legacy_version_info())
+
+    fake_draft_path = Path(project["output_dir"]) / "fake-draft"
+    fake_draft_path.mkdir()
+
+    def _fake_write(self, timeline, project_name):
+        return fake_draft_path
+
+    monkeypatch.setattr(DirectDraftWriter, "write", _fake_write)
+
+    task = jianying_tools.edit_export_jianying(edit["id"], "目标草稿")
+
+    assert task["status"] == "completed"
+    result = task["result"]
+    assert result["strategy"] == "direct_write"
+    assert result["confirmation_required"] is False
+    assert result["jianying_version"] == "5.9.0"
+    assert "next_cli_args" not in result
+
+
+def test_export_jianying_uses_import_package_for_modern_version(tmp_path: Path, monkeypatch) -> None:
+    """新版剪映路径应返回 strategy=import_package 且 confirmation_required=True。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    project, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _modern_version_info())
+    monkeypatch.setattr(jianying_tools, "prepare_import_package", _fake_prepare)
+
+    task = jianying_tools.edit_export_jianying(edit["id"], "目标草稿")
+
+    assert task["status"] == "completed"
+    result = task["result"]
+    assert result["strategy"] == "import_package"
+    assert result["confirmation_required"] is True
+    assert result["jianying_version"] == "10.7.0"
+    assert result["next_cli_args"]
+
+
+def test_export_jianying_uses_import_package_for_unknown_version(tmp_path: Path, monkeypatch) -> None:
+    """版本未知时保守回退到 import_package 路径。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    project, edit = _create_edit(tmp_path, monkeypatch)
+    unknown_info = JianyingVersionInfo(
+        version=None, encrypted_drafts=True, detection_method="unknown", executable_path=None
+    )
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: unknown_info)
+    monkeypatch.setattr(jianying_tools, "prepare_import_package", _fake_prepare)
+
+    task = jianying_tools.edit_export_jianying(edit["id"], "目标草稿")
+
+    assert task["status"] == "completed"
+    assert task["result"]["strategy"] == "import_package"
+    assert task["result"]["jianying_version"] is None

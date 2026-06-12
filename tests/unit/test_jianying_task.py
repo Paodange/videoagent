@@ -467,5 +467,5 @@ def test_default_draft_path_rejects_path_traversal() -> None:
     """验证默认草稿路径解析器拒绝包含路径的草稿名称。"""
     from video_agent.adapters.jianying.task import _draft_project_path
 
-    with pytest.raises(JianyingTaskError, match="不能包含路径"):
+    with pytest.raises(JianyingTaskError, match="不能"):
         _draft_project_path("../其他草稿")

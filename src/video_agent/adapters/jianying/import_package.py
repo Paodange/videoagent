@@ -37,7 +37,7 @@ def _run_ffmpeg(arguments: list[str]) -> None:
         raise ImportPackageError(result.stderr.strip() or "FFmpeg 执行失败")
 
 
-def _validate_supported_video_timeline(timeline: Timeline) -> list[Clip]:
+def validate_supported_video_timeline(timeline: Timeline) -> list[Clip]:
     """校验并返回第一版剪映导入包支持的视频片段。
 
     参数:
@@ -81,7 +81,7 @@ def prepare_import_package(timeline: Timeline, output: Path) -> Path:
     output = output.resolve()
     if output.exists():
         raise ImportPackageError(f"导入包目录已存在: {output}")
-    video_clips = _validate_supported_video_timeline(timeline)
+    video_clips = validate_supported_video_timeline(timeline)
     output.parent.mkdir(parents=True, exist_ok=True)
     # 临时目录与目标目录位于同一父目录，最终改名不会跨文件系统。
     working = Path(tempfile.mkdtemp(prefix=f".{output.name}-", dir=output.parent))

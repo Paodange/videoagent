@@ -35,11 +35,12 @@ def _draft_project_path(project_name: str) -> Path:
     异常:
         JianyingTaskError: 草稿名称不合法或无法获得本地应用数据目录时抛出。
     """
-    if Path(project_name).name != project_name:
-        raise JianyingTaskError("目标草稿名称不能包含路径")
-    if not (local_app_data := os.environ.get("LOCALAPPDATA")):
-        raise JianyingTaskError("无法获得 LOCALAPPDATA，不能定位剪映原生草稿")
-    return Path(local_app_data) / "JianyingPro/User Data/Projects/com.lveditor.draft" / project_name
+    try:
+        from video_agent.adapters.jianying.version import draft_project_path
+
+        return draft_project_path(project_name)
+    except RuntimeError as exc:
+        raise JianyingTaskError(str(exc)) from exc
 
 
 def _draft_file_state(project_path: Path) -> dict[str, dict[str, int]]:
