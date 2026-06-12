@@ -1,0 +1,10 @@
+Video Agent 便携版 {version}
+
+解压后，在 PowerShell 或命令提示符中运行：
+  .\video-agent.exe doctor --setup
+
+按输出的配置说明在 Cherry Studio 中添加 MCP Server。
+
+数据目录：%APPDATA%\video-agent（删除本目录不影响已有项目数据）
+
+更多信息：https://github.com/Paodange/videoagent
