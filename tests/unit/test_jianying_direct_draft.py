@@ -77,10 +77,13 @@ def test_write_raises_when_lib_not_installed(tmp_path):
     draft_root.mkdir()
     timeline = _make_timeline(tmp_path)
 
-    def _raise_import_error():
-        raise ImportError("No module named 'pyJianYingDraft'")
-
-    with patch("video_agent.adapters.jianying.direct_draft._import_draft_lib", side_effect=_raise_import_error):
+    with patch(
+        "video_agent.adapters.jianying.direct_draft._import_draft_lib",
+        side_effect=DirectDraftError(
+            "pyJianYingDraft 未安装，无法写入旧版剪映草稿。"
+            " 请运行: uv pip install 'video-agent[jianying-legacy]'"
+        ),
+    ):
         writer = DirectDraftWriter(draft_root=draft_root)
         with pytest.raises(DirectDraftError, match="jianying-legacy"):
             writer.write(timeline, "我的草稿")

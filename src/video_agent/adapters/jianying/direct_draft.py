@@ -77,16 +77,7 @@ class DirectDraftWriter:
         except ImportPackageError as exc:
             raise DirectDraftError(str(exc)) from exc
 
-        try:
-            lib = _import_draft_lib()
-        except DirectDraftError:
-            raise
-        except ImportError as exc:
-            # 兼容测试侧直接替换 _import_draft_lib 并抛出 ImportError 的场景
-            raise DirectDraftError(
-                "pyJianYingDraft 未安装，无法写入旧版剪映草稿。"
-                " 请运行: uv pip install 'video-agent[jianying-legacy]'"
-            ) from exc
+        lib = _import_draft_lib()
 
         root = self._draft_root if self._draft_root is not None else _resolve_default_draft_root()
         draft_path = root / project_name
