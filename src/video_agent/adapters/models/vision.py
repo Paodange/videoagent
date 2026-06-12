@@ -60,24 +60,44 @@ class OpenAICompatibleVisualAnalyzer:
         self._config = config
 
     def analyze_keyframe(
-        self, keyframe: bytes | str, media_type: str = "image/jpeg"
+        self,
+        keyframe: bytes | str | list[bytes],
+        media_type: str = "image/jpeg",
     ) -> VisualObservation:
-        """发送关键帧并严格解析视觉观察结果。
+        """发送单张或多张关键帧并严格解析结构化视觉观察结果。
 
         参数:
-            keyframe: 图片原始字节、base64 字符串或图片 data URL，不接受文件路径。
+            keyframe: 图片原始字节、base64 字符串、图片 data URL，
+                      或多张帧的字节列表（按时序排列）。
             media_type: 原始字节或裸 base64 字符串对应的图片 MIME 类型。
 
         返回:
-            仅包含摘要、标签和置信度的标准化视觉观察。
+            含摘要、标签、置信度及结构化属性的标准化视觉观察。
 
         异常:
             CapabilityUnavailableError: 网关未配置时抛出。
-            AnalysisAdapterError: 输入、HTTP 调用或模型结果不符合协议时抛出。
+            AnalysisAdapterError: 输入无效、HTTP 调用或模型结果不符合协议时抛出。
         """
         if self._config is None:
             raise CapabilityUnavailableError("视觉分析能力未配置")
-        image_url = _image_data_url(keyframe, media_type)
+        if isinstance(keyframe, list):
+            if not keyframe:
+                raise AnalysisAdapterError("关键帧列表不能为空")
+            if len(keyframe) == 1:
+                return self.analyze_keyframe(keyframe[0], media_type)
+            image_urls = [_image_data_url(f, media_type) for f in keyframe]
+            user_content: list[dict] = [
+                {"type": "text", "text": "按时序分析这组关键帧。"}
+            ] + [
+                {"type": "image_url", "image_url": {"url": url}}
+                for url in image_urls
+            ]
+        else:
+            image_url = _image_data_url(keyframe, media_type)
+            user_content = [
+                {"type": "text", "text": "分析这张关键帧。"},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]
         payload = {
             "model": self._config.model,
             "temperature": 0,
@@ -86,19 +106,20 @@ class OpenAICompatibleVisualAnalyzer:
                 {
                     "role": "system",
                     "content": (
-                        "仅返回 JSON 对象，且顶层只能包含 summary、tags、confidence。"
-                        "tags 中每项只能包含 name、source、confidence；"
-                        "source 必须说明标签来源，所有 confidence 必须为 0 到 1。"
+                        "仅返回 JSON 对象，顶层只能包含以下字段："
+                        "summary（字符串，描述画面内容或帧间变化）、"
+                        "tags（列表，每项含 name/source/confidence）、"
+                        "confidence（0 到 1）、"
+                        "shot_size（close_up/medium/wide/aerial 之一，或 null）、"
+                        "emotion（happy/sad/tense/calm/neutral 之一，或 null）、"
+                        "color_mood（warm/cool/neutral/dark 之一，或 null）、"
+                        "camera_movement（static/zoom_in/zoom_out/pan/handheld 之一，或 null）、"
+                        "scene_type（indoor/outdoor/studio/nature 之一，或 null）。"
+                        "不确定时返回 null。source 必须说明标签来源，"
                         "不得返回文件路径或其他字段。"
                     ),
                 },
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "分析这张关键帧。"},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                },
+                {"role": "user", "content": user_content},
             ],
         }
         headers = {"Content-Type": "application/json"}

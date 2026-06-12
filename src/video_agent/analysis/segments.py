@@ -88,3 +88,30 @@ def detect_video_segments(
         ),
         [],
     )
+
+
+def sample_keyframe_positions(start_ms: int, end_ms: int) -> list[int]:
+    """按采样策略返回片段内关键帧抽取时间点列表。
+
+    时长小于 2000ms 返回单个中点；否则返回 25%、50%、75% 三个时间点。
+
+    参数:
+        start_ms: 片段开始时间，单位为毫秒。
+        end_ms: 片段结束时间，单位为毫秒。
+
+    返回:
+        片段内的关键帧时间点列表，元素为毫秒整数。
+
+    异常:
+        ValueError: end_ms 不大于 start_ms 时抛出。
+    """
+    if end_ms <= start_ms:
+        raise ValueError("end_ms 必须大于 start_ms")
+    duration = end_ms - start_ms
+    if duration < 2000:
+        return [start_ms + duration // 2]
+    return [
+        start_ms + duration // 4,
+        start_ms + duration // 2,
+        start_ms + 3 * duration // 4,
+    ]

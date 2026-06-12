@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -50,13 +50,18 @@ class VisualTag(BaseModel):
 
 
 class VisualObservation(BaseModel):
-    """描述单张关键帧的标准化视觉观察结果。"""
+    """描述关键帧（单张或多张）的标准化视觉观察结果。"""
 
     model_config = ConfigDict(extra="forbid")
 
     summary: str = Field(min_length=1)
     tags: list[VisualTag]
     confidence: float = Field(ge=0, le=1)
+    shot_size: Literal["close_up", "medium", "wide", "aerial"] | None = None
+    emotion: Literal["happy", "sad", "tense", "calm", "neutral"] | None = None
+    color_mood: Literal["warm", "cool", "neutral", "dark"] | None = None
+    camera_movement: Literal["static", "zoom_in", "zoom_out", "pan", "handheld"] | None = None
+    scene_type: Literal["indoor", "outdoor", "studio", "nature"] | None = None
 
 
 class Transcriber(Protocol):
@@ -82,12 +87,12 @@ class VisualAnalyzer(Protocol):
     """定义关键帧视觉分析能力的领域接口。"""
 
     def analyze_keyframe(
-        self, keyframe: bytes | str, media_type: str = "image/jpeg"
+        self, keyframe: bytes | str | list[bytes], media_type: str = "image/jpeg"
     ) -> VisualObservation:
-        """分析关键帧字节、base64 字符串或图片 data URL。
+        """分析关键帧字节、base64 字符串、data URL 或多图字节列表。
 
         参数:
-            keyframe: 图片原始字节、base64 字符串或图片 data URL，不接受文件路径。
+            keyframe: 图片原始字节、base64 字符串、图片 data URL，或按时序排列的多张帧字节列表。
             media_type: 原始字节或裸 base64 字符串对应的图片 MIME 类型。
 
         返回:
@@ -138,12 +143,12 @@ class UnavailableVisualAnalyzer:
         self._reason = reason
 
     def analyze_keyframe(
-        self, keyframe: bytes | str, media_type: str = "image/jpeg"
+        self, keyframe: bytes | str | list[bytes], media_type: str = "image/jpeg"
     ) -> VisualObservation:
         """拒绝视觉分析请求并报告能力不可用。
 
         参数:
-            keyframe: 调用方请求分析的图片字节、base64 字符串或 data URL。
+            keyframe: 调用方请求分析的图片输入（字节、base64 或多图列表）。
             media_type: 图片 MIME 类型。
 
         返回:
