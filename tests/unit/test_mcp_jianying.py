@@ -72,6 +72,7 @@ def test_export_jianying_creates_safe_package_task(tmp_path: Path, monkeypatch) 
         monkeypatch: pytest 提供的运行时替换工具。
     """
     project, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _modern_version_info())
     monkeypatch.setattr(jianying_tools, "prepare_import_package", _fake_prepare)
 
     task = jianying_tools.edit_export_jianying(edit["id"], "目标草稿")
@@ -110,6 +111,7 @@ def test_export_jianying_existing_package_fails_without_overwrite(tmp_path: Path
         monkeypatch: pytest 提供的运行时替换工具。
     """
     project, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _modern_version_info())
     package = Path(project["output_dir"]) / f"{edit['id']}-jianying"
     package.mkdir()
     marker = package / "keep.txt"

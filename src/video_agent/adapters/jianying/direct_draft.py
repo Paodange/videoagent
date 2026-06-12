@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from video_agent.adapters.jianying.import_package import ImportPackageError, _validate_supported_video_timeline
+from video_agent.adapters.jianying.import_package import ImportPackageError, validate_supported_video_timeline
 from video_agent.timeline import Timeline, TrackType
 
 
@@ -73,7 +73,7 @@ class DirectDraftWriter:
             OSError: 草稿目录无法创建时抛出。
         """
         try:
-            video_clips = _validate_supported_video_timeline(timeline)
+            video_clips = validate_supported_video_timeline(timeline)
         except ImportPackageError as exc:
             raise DirectDraftError(str(exc)) from exc
 
@@ -85,12 +85,18 @@ class DirectDraftWriter:
             raise DirectDraftError(f"草稿目录已存在: {draft_path}")
 
         draft_path.mkdir(parents=True)
+        success = False
         try:
             self._write_draft(timeline, video_clips, draft_path, lib)
+            success = True
         except DirectDraftError:
             raise
         except Exception as exc:
             raise DirectDraftError(f"pyJianYingDraft 写入失败: {exc}") from exc
+        finally:
+            if not success:
+                import shutil
+                shutil.rmtree(draft_path, ignore_errors=True)
         return draft_path
 
     def _write_draft(self, timeline, video_clips, draft_path, lib) -> None:
