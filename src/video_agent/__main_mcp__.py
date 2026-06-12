@@ -1,5 +1,17 @@
-"""PyInstaller 便携包 MCP 服务器入口点。"""
+"""PyInstaller 便携包 MCP 服务器入口点。
+
+在冻结模式下将 exe 所在目录前置到 PATH，确保 shutil.which 能发现
+同目录下的 ffmpeg.exe / ffprobe.exe。
+"""
 from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+if getattr(sys, "frozen", False):
+    _exe_dir = str(Path(sys.executable).parent.resolve())
+    os.environ["PATH"] = _exe_dir + os.pathsep + os.environ.get("PATH", "")
 
 from video_agent.mcp.server import main
 

@@ -26,7 +26,7 @@ function Invoke-SmokeTest {
 $Cli = Join-Path $PortableDir "video-agent.exe"
 $Mcp = Join-Path $PortableDir "video-agent-mcp.exe"
 
-Invoke-SmokeTest $Cli @("--version")
+Invoke-SmokeTest $Cli @("--help")
 Invoke-SmokeTest $Cli @("doctor")
 Invoke-SmokeTest $Cli @("doctor", "--setup") -MustContain "video-agent-mcp.exe"
 Invoke-SmokeTest $Mcp @("--help")
