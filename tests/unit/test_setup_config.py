@@ -61,3 +61,17 @@ def test_doctor_setup_prints_mcp_config():
     result = runner.invoke(app, ["doctor", "--setup"])
     # doctor may exit non-zero if env tools missing; we only check output content
     assert "video-agent-mcp.exe" in result.output
+
+
+def test_main_cli_module_importable():
+    """__main_cli__ 模块可正常导入，不抛出异常。"""
+    import importlib
+    mod = importlib.import_module("video_agent.__main_cli__")
+    assert mod is not None
+
+
+def test_main_mcp_module_importable():
+    """__main_mcp__ 模块可正常导入，不抛出异常。"""
+    import importlib
+    mod = importlib.import_module("video_agent.__main_mcp__")
+    assert mod is not None
