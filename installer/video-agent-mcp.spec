@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec — video-agent-mcp MCP 服务器（onedir）。"""
+"""PyInstaller spec -- video-agent-mcp MCP server (onedir)."""
+
+import os
+ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 block_cipher = None
 
 a = Analysis(
-    ["src/video_agent/__main_mcp__.py"],
-    pathex=["src"],
+    [os.path.join(ROOT, "src", "video_agent", "__main_mcp__.py")],
+    pathex=[os.path.join(ROOT, "src")],
     binaries=[],
     datas=[],
     hiddenimports=[

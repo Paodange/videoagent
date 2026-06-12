@@ -1,11 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec — video-agent CLI（onefile）。"""
+"""PyInstaller spec -- video-agent CLI (onefile)."""
+
+import os
+ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
 block_cipher = None
 
 a = Analysis(
-    ["src/video_agent/__main_cli__.py"],
-    pathex=["src"],
+    [os.path.join(ROOT, "src", "video_agent", "__main_cli__.py")],
+    pathex=[os.path.join(ROOT, "src")],
     binaries=[],
     datas=[],
     hiddenimports=[
