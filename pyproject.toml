@@ -30,6 +30,9 @@ automation = [
     "psutil>=7,<8",
     "pywinauto>=0.6.9,<1",
 ]
+jianying-legacy = [
+    "pyJianYingDraft>=0.1",
+]
 dev = [
     "pytest>=8,<10",
 ]
@@ -42,4 +45,5 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [
     "jianying_ui: 必须显式授权才会操作真实剪映桌面的端到端测试",
+    "jianying_legacy: 必须显式授权才会写入真实旧版剪映草稿目录的端到端测试",
 ]
