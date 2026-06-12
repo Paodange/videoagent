@@ -53,6 +53,42 @@ def _directory_writable(data_dir: Path) -> bool:
     return True
 
 
+def _build_jianying_section() -> dict[str, object]:
+    """构建剪映诊断信息，包含版本检测结果和导出策略。
+
+    返回:
+        含平台支持状态、版本信息和导出策略的剪映诊断字典。
+    """
+    section: dict[str, object] = {
+        "platform_supported": sys.platform == "win32",
+        "automation_available": importlib.util.find_spec("pywinauto") is not None,
+        "direct_write_available": importlib.util.find_spec("pyJianYingDraft") is not None,
+    }
+    if sys.platform == "win32":
+        from video_agent.adapters.jianying.version import detect_jianying_version
+
+        version_info = detect_jianying_version()
+        ver = ".".join(str(v) for v in version_info.version) if version_info.version else None
+        section.update(
+            {
+                "version": ver,
+                "detection_method": version_info.detection_method,
+                "encrypted_drafts": version_info.encrypted_drafts,
+                "export_strategy": "direct_write" if version_info.supports_direct_write else "import_package",
+            }
+        )
+    else:
+        section.update(
+            {
+                "version": None,
+                "detection_method": None,
+                "encrypted_drafts": None,
+                "export_strategy": None,
+            }
+        )
+    return section
+
+
 def doctor_report(
     data_dir: Path | None = None,
     config_path: Path | None = None,
@@ -86,10 +122,7 @@ def doctor_report(
             "writable": _directory_writable(resolved_data_dir),
             "database_exists": (resolved_data_dir / "records.sqlite3").is_file(),
         },
-        "jianying": {
-            "platform_supported": sys.platform == "win32",
-            "automation_available": importlib.util.find_spec("pywinauto") is not None,
-        },
+        "jianying": _build_jianying_section(),
     }
     report["ready"] = bool(
         dependencies.get("ffmpeg", {}).get("available")

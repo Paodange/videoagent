@@ -8,6 +8,8 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from video_agent.cli import app
+from video_agent import diagnostics as diagnostics_mod
+from video_agent.adapters.jianying.version import JianyingVersionInfo
 from video_agent.diagnostics import collect_diagnostics, doctor_report
 
 
@@ -96,3 +98,59 @@ def test_doctor_report_redacts_dependency_version_paths(tmp_path: Path, monkeypa
     content = json.dumps(doctor_report(tmp_path / "data", tmp_path / "config.json"))
 
     assert r"C:\private" not in content
+
+
+def test_doctor_report_includes_jianying_version_fields(tmp_path, monkeypatch):
+    """验证 doctor_report 在 jianying 部分包含版本检测字段。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    mock_info = JianyingVersionInfo(
+        version=(10, 7, 0),
+        encrypted_drafts=True,
+        detection_method="executable",
+        executable_path=None,
+    )
+    monkeypatch.setattr(diagnostics_mod, "_build_jianying_section", lambda: {
+        "platform_supported": True,
+        "automation_available": False,
+        "direct_write_available": False,
+        "version": "10.7.0",
+        "detection_method": "executable",
+        "encrypted_drafts": True,
+        "export_strategy": "import_package",
+    })
+
+    report = doctor_report(data_dir=tmp_path / "data", config_path=tmp_path / "cfg.json")
+
+    jianying = report["jianying"]
+    assert jianying["version"] == "10.7.0"
+    assert jianying["detection_method"] == "executable"
+    assert jianying["encrypted_drafts"] is True
+    assert jianying["export_strategy"] == "import_package"
+    assert "direct_write_available" in jianying
+
+
+def test_doctor_report_jianying_direct_write_strategy(tmp_path, monkeypatch):
+    """旧版剪映检测结果应报告 direct_write 策略。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    monkeypatch.setattr(diagnostics_mod, "_build_jianying_section", lambda: {
+        "platform_supported": True,
+        "automation_available": False,
+        "direct_write_available": True,
+        "version": "5.9.0",
+        "detection_method": "executable",
+        "encrypted_drafts": False,
+        "export_strategy": "direct_write",
+    })
+
+    report = doctor_report(data_dir=tmp_path / "data", config_path=tmp_path / "cfg.json")
+
+    assert report["jianying"]["export_strategy"] == "direct_write"
+    assert report["jianying"]["version"] == "5.9.0"
