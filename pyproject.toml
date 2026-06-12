@@ -36,6 +36,9 @@ jianying-legacy = [
 dev = [
     "pytest>=8,<10",
 ]
+packaging = [
+    "pyinstaller>=6,<7",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/video_agent"]
