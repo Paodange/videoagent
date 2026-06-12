@@ -30,6 +30,7 @@ from video_agent.analysis import (
     MaterialAnalysisStatus,
     MaterialSegment,
     detect_video_segments,
+    sample_keyframe_positions,
     stable_segment_id,
 )
 from video_agent.analysis.finished import (
@@ -1303,22 +1304,43 @@ def project_analyze_materials(
                     visual_summary = None
                     visual_confidence = None
                     labels = []
+                    keyframe_path: str | None = None
+                    temp_frames: list[Path] = []
                     try:
-                        extracted = extract_keyframe(
-                            source, (start_ms + end_ms) // 2, keyframe
-                        )
-                        keyframe_path = str(
-                            _require_within(
-                                Path(extracted), analysis_dir, must_exist=True
-                            )
-                        )
+                        positions = sample_keyframe_positions(start_ms, end_ms)
+                        mid_index = len(positions) // 2
+                        extracted_bytes: list[bytes] = []
+                        for i, pos_ms in enumerate(positions):
+                            if i == mid_index:
+                                frame_path = keyframe
+                            else:
+                                frame_path = _require_within(
+                                    analysis_dir
+                                    / material_id
+                                    / f"{segment_id}_frame{i}.jpg",
+                                    analysis_dir,
+                                )
+                                temp_frames.append(frame_path)
+                            ext = extract_keyframe(source, pos_ms, frame_path)
+                            extracted_bytes.append(Path(ext).read_bytes())
+                            if i == mid_index:
+                                keyframe_path = str(
+                                    _require_within(
+                                        Path(ext), analysis_dir, must_exist=True
+                                    )
+                                )
                         if (
                             visual_analyzer is not None
                             and visual_unavailable_reason is None
                         ):
                             try:
+                                frame_input = (
+                                    extracted_bytes
+                                    if len(extracted_bytes) > 1
+                                    else extracted_bytes[0]
+                                )
                                 observation = visual_analyzer.analyze_keyframe(
-                                    Path(keyframe_path).read_bytes()
+                                    frame_input
                                 )
                                 visual_summary = observation.summary
                                 visual_confidence = observation.confidence
@@ -1330,6 +1352,22 @@ def project_analyze_materials(
                                     }
                                     for tag in observation.tags
                                 ]
+                                for field_name in (
+                                    "shot_size",
+                                    "emotion",
+                                    "color_mood",
+                                    "camera_movement",
+                                    "scene_type",
+                                ):
+                                    value = getattr(observation, field_name, None)
+                                    if value is not None:
+                                        labels.append(
+                                            {
+                                                "name": f"{field_name}:{value}",
+                                                "source": "vision_structured",
+                                                "confidence": observation.confidence,
+                                            }
+                                        )
                                 visual_successes += 1
                             except CapabilityUnavailableError as error:
                                 visual_unavailable_reason = _safe_error_message(error)
@@ -1344,6 +1382,9 @@ def project_analyze_materials(
                         keyframe_failures.append(
                             f"{segment_id}: {_safe_error_message(error)}"
                         )
+                    finally:
+                        for tmp in temp_frames:
+                            tmp.unlink(missing_ok=True)
                     segment = MaterialSegment(
                         id=segment_id,
                         project_id=project_id,

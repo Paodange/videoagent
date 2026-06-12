@@ -71,7 +71,7 @@ def _fake_detect(path: Path, duration_ms: int):
 
 
 def _fake_extract(source: Path, at_ms: int, output: Path) -> Path:
-    """模拟在片段中点成功抽取关键帧。
+    """模拟任意时间点抽取关键帧成功。
 
     参数:
         source: 被分析的视频路径。
@@ -81,7 +81,6 @@ def _fake_extract(source: Path, at_ms: int, output: Path) -> Path:
     返回:
         已创建的关键帧输出路径。
     """
-    assert at_ms == 1000
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_bytes(b"jpg")
     return output
@@ -635,3 +634,89 @@ def test_transcription_failure_keeps_base_segments(tmp_path: Path, monkeypatch) 
     assert segment["transcript"] is None
     assert analysis["status"] == "completed"
     assert capability["transcription"] == "available"
+
+
+def test_analyze_visual_structured_labels_written_to_segment(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证视觉分析结构化字段以 vision_structured 来源写入片段 labels。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    import json as _json
+
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "video.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("VIDEO_AGENT_VISION_BASE_URL", "https://vision.invalid/v1")
+    monkeypatch.setenv("VIDEO_AGENT_VISION_MODEL", "vision-model")
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
+    monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
+
+    visual_json = _json.dumps(
+        {
+            "summary": "人物在室内对镜头微笑",
+            "tags": [],
+            "confidence": 0.9,
+            "shot_size": "medium",
+            "emotion": "happy",
+            "color_mood": "warm",
+            "camera_movement": None,
+            "scene_type": "indoor",
+        }
+    )
+    api_body = _json.dumps(
+        {"choices": [{"message": {"content": visual_json}}]}
+    ).encode()
+
+    class _FakeResp:
+        """模拟 urlopen 返回的上下文管理响应。"""
+
+        def __enter__(self):
+            """进入响应上下文。
+
+            返回:
+                当前假响应。
+            """
+            return self
+
+        def __exit__(self, *args):
+            """退出响应上下文。
+
+            参数:
+                args: 上下文管理器传入的异常信息。
+            """
+
+        def read(self) -> bytes:
+            """读取假响应内容。
+
+            返回:
+                编码后的 OpenAI-compatible 响应。
+            """
+            return api_body
+
+    monkeypatch.setattr(
+        "video_agent.adapters.models.vision.urlopen",
+        lambda req, timeout: _FakeResp(),
+    )
+
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
+    _wait(server.project_scan_materials(project["id"])["id"])
+    _wait(server.project_analyze_materials(project["id"])["id"])
+
+    segment = server._list_records("material_segments")[0]
+    label_names = {item["name"] for item in segment["labels"]}
+    label_sources = {item["source"] for item in segment["labels"]}
+
+    assert "shot_size:medium" in label_names
+    assert "emotion:happy" in label_names
+    assert "color_mood:warm" in label_names
+    assert "scene_type:indoor" in label_names
+    assert not any("camera_movement" in n for n in label_names)
+    assert "vision_structured" in label_sources
