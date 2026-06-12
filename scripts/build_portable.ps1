@@ -22,11 +22,11 @@ $FfmpegExe = Join-Path $FfmpegDir "ffmpeg.exe"
 $FfprobeExe = Join-Path $FfmpegDir "ffprobe.exe"
 
 if (-not (Test-Path $FfmpegExe)) {
-    Write-Error "缺少 $FfmpegExe — 请从 https://www.gyan.dev/ffmpeg/builds/ 下载静态构建并放入 build\ffmpeg-vendor\"
+    Write-Error "缺少 $FfmpegExe — 请从 gyan.dev/ffmpeg/builds/ 下载静态构建并将 ffmpeg.exe 放入 build\ffmpeg-vendor 目录"
     exit 1
 }
 if (-not (Test-Path $FfprobeExe)) {
-    Write-Error "缺少 $FfprobeExe — 请从 https://www.gyan.dev/ffmpeg/builds/ 下载静态构建并放入 build\ffmpeg-vendor\"
+    Write-Error "缺少 $FfprobeExe — 请从 gyan.dev/ffmpeg/builds/ 下载静态构建并将 ffprobe.exe 放入 build\ffmpeg-vendor 目录"
     exit 1
 }
 
