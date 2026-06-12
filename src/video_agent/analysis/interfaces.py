@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -57,11 +57,11 @@ class VisualObservation(BaseModel):
     summary: str = Field(min_length=1)
     tags: list[VisualTag]
     confidence: float = Field(ge=0, le=1)
-    shot_size: str | None = None        # close_up / medium / wide / aerial
-    emotion: str | None = None          # happy / sad / tense / calm / neutral
-    color_mood: str | None = None       # warm / cool / neutral / dark
-    camera_movement: str | None = None  # static / zoom_in / zoom_out / pan / handheld
-    scene_type: str | None = None       # indoor / outdoor / studio / nature
+    shot_size: Literal["close_up", "medium", "wide", "aerial"] | None = None
+    emotion: Literal["happy", "sad", "tense", "calm", "neutral"] | None = None
+    color_mood: Literal["warm", "cool", "neutral", "dark"] | None = None
+    camera_movement: Literal["static", "zoom_in", "zoom_out", "pan", "handheld"] | None = None
+    scene_type: Literal["indoor", "outdoor", "studio", "nature"] | None = None
 
 
 class Transcriber(Protocol):

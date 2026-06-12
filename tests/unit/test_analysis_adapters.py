@@ -349,10 +349,12 @@ def test_visual_analyzer_sends_multi_image_request(
 
     payload = json.loads(received[0].data)
     user_content = payload["messages"][1]["content"]
+    assert user_content[0] == {"type": "text", "text": "按时序分析这组关键帧。"}
     image_items = [item for item in user_content if item.get("type") == "image_url"]
     assert len(image_items) == 3
     assert result.shot_size == "medium"
     assert result.emotion == "calm"
+    assert result.color_mood == "warm"
     assert result.camera_movement == "static"
     assert result.scene_type == "indoor"
 
