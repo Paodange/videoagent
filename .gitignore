@@ -11,3 +11,5 @@ build/
 output/
 diagnostics/
 backups/
+dist/
+build/

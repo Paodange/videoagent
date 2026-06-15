@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from video_agent.adapters.ffmpeg.preview import _seconds, _write_srt
+from video_agent.runtime import resolve_executable
 from video_agent.timeline import Clip, Timeline, TrackType
 
 
@@ -23,7 +24,7 @@ def _run_ffmpeg(arguments: list[str]) -> None:
     异常:
         ImportPackageError: FFmpeg 不可用或执行失败时抛出。
     """
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_executable("ffmpeg")
     if not ffmpeg:
         raise ImportPackageError("未找到 ffmpeg")
     result = subprocess.run(

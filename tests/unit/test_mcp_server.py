@@ -407,6 +407,7 @@ def test_server_registers_minimum_tools() -> None:
         "style_list",
         "style_revise",
         "edit_create",
+        "edit_revise",
         "edit_export_jianying",
         "edit_render_preview",
         "task_cancel",

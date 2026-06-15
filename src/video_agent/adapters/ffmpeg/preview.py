@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 from video_agent.timeline import Timeline, TrackType
+from video_agent.runtime import resolve_executable
 
 
 class PreviewRenderError(RuntimeError):
@@ -88,7 +88,7 @@ def render_preview(timeline: Timeline, output: Path) -> Path:
     异常:
         PreviewRenderError: FFmpeg 不可用、时间线暂不支持或渲染失败时抛出。
     """
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_executable("ffmpeg")
     video_tracks = [track for track in timeline.tracks if track.type == TrackType.VIDEO]
     audio_clips = [clip for track in timeline.tracks if track.type == TrackType.AUDIO for clip in track.clips]
     if not ffmpeg:

@@ -44,7 +44,12 @@ from video_agent.analysis.interfaces import (
     VisualAnalyzer,
 )
 from video_agent.config import TrialConfig, TrialMode, load_trial_config
-from video_agent.editing import search_segments, select_materials_with_fallback
+from video_agent.editing import (
+    parse_revision_operations,
+    revise_video_timeline,
+    search_segments,
+    select_materials_with_fallback,
+)
 from video_agent.media.probe import probe_media
 from video_agent.mcp.jianying_tools import edit_export_jianying
 from video_agent.models import ModelGatewayConfig, OpenAICompatibleModelGateway
@@ -60,6 +65,7 @@ from video_agent.styles import (
     revise_style_profile,
 )
 from video_agent.timeline import Canvas, Clip, Timeline, Track, TrackType
+from video_agent.runtime import apply_desktop_environment
 
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
@@ -2214,6 +2220,111 @@ def edit_create(
 
 
 @mcp.tool()
+def edit_revise(edit_id: str, reason: str, operations: list[dict]) -> dict:
+    """使用受控结构化操作创建新的剪辑修订版本。
+
+    参数:
+        edit_id: 待修订的原剪辑 ID。
+        reason: 用户提出本次修改的自然语言原因。
+        operations: 删除、调序、裁剪或可信片段替换操作列表。
+
+    返回:
+        保留原剪辑并新建的修订剪辑记录。
+
+    异常:
+        ValueError: 原剪辑、素材索引、修订操作、裁剪范围或替换片段不可信时抛出。
+        OSError: 项目、素材、片段或剪辑记录无法读写时抛出。
+    """
+    original, project = _authorized_edit(edit_id)
+    normalized_reason = reason.strip()
+    if not normalized_reason:
+        raise ValueError("剪辑修订原因不能为空")
+    parsed = parse_revision_operations(operations)
+    material_index = _read("materials", project["id"])
+    if material_index.get("id") != project["id"]:
+        raise ValueError(f"素材索引项目归属已被篡改: {project['id']}")
+    materials_dir = Path(project["materials_dir"])
+    materials_by_id: dict[str, dict] = {}
+    materials_by_path: dict[Path, dict] = {}
+    for material in material_index.get("materials", []):
+        source = _require_within(Path(material["path"]), materials_dir, must_exist=True)
+        relative_path = source.relative_to(materials_dir.resolve()).as_posix()
+        material_id = material.get("id")
+        duration_ms = material.get("duration_ms")
+        if (
+            not isinstance(material_id, str)
+            or not isinstance(duration_ms, int)
+            or duration_ms <= 0
+            or material.get("relative_path") != relative_path
+            or material_id != _material_id(project["id"], relative_path)
+            or material_id in materials_by_id
+        ):
+            raise ValueError(f"素材索引记录已被篡改: {material_id}")
+        materials_by_id[material_id] = material
+        materials_by_path[source] = material
+
+    timeline = Timeline.model_validate(original["timeline"])
+    for operation in parsed:
+        if operation.operation != "trim":
+            continue
+        clip = next(
+            (
+                item
+                for track in timeline.tracks
+                for item in track.clips
+                if item.id == operation.clip_id
+            ),
+            None,
+        )
+        if clip is None or clip.source is None:
+            continue
+        material = materials_by_path.get(Path(clip.source).resolve())
+        source_start_ms = (
+            operation.source_start_ms
+            if operation.source_start_ms is not None
+            else clip.source_start_ms
+        )
+        if material is None or source_start_ms + operation.duration_ms > material["duration_ms"]:
+            raise ValueError(f"修订裁剪范围越过可信素材时长: {operation.clip_id}")
+
+    replacement_clips = {}
+    for segment in _trusted_project_segments(project["id"], list(materials_by_id.values())):
+        material = materials_by_id[segment["material_id"]]
+        duration_ms = segment["end_ms"] - segment["start_ms"]
+        replacement_clips[segment["id"]] = Clip(
+            id=f"replacement-{segment['id']}",
+            source=Path(material["path"]),
+            source_start_ms=segment["start_ms"],
+            source_duration_ms=duration_ms,
+            timeline_start_ms=0,
+            duration_ms=duration_ms,
+        )
+
+    revised_timeline = revise_video_timeline(
+        timeline,
+        parsed,
+        replacement_clips,
+        f"timeline_{uuid4().hex}",
+    )
+    revised_id = f"edit_{uuid4().hex}"
+    revised = {
+        **original,
+        "id": revised_id,
+        "parent_edit_id": edit_id,
+        "revision_reason": normalized_reason,
+        "revision_operations": [item.model_dump(mode="json") for item in parsed],
+        "timeline": revised_timeline.model_dump(mode="json"),
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    _write(
+        "edit_authorizations",
+        {"id": revised_id, "project_id": original["project_id"]},
+    )
+    return _write("edits", revised)
+
+
+@mcp.tool()
 def edit_render_preview(edit_id: str) -> dict:
     """提交渲染指定剪辑 FFmpeg 预览的后台任务。
 
@@ -2296,4 +2407,5 @@ def task_cancel(task_id: str) -> dict:
 
 def main() -> None:
     """通过标准输入输出启动 Video Agent MCP Server。"""
+    apply_desktop_environment()
     mcp.run(transport="stdio")

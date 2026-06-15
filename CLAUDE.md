@@ -44,7 +44,7 @@ video-agent doctor          # 加 --json 输出机器可读格式
 ```
 
 CLI 入口（定义于 `pyproject.toml`）：
-- `video-agent` → `video_agent.cli:app`（Typer 开发 CLI：`doctor`、`validate-timeline`、`probe-media`、`render-preview`、`export-jianying`、`prepare-jianying`、`backup`/`restore`、`diagnostics collect`，以及各 `*-jianying-*`/`run-jianying-task` UI 自动化命令）。
+- `video-agent` → `video_agent.cli:main`（Typer 开发 CLI：`doctor`、`validate-timeline`、`probe-media`、`render-preview`、`export-jianying`、`prepare-jianying`、`backup`/`restore`、`diagnostics collect`，以及各 `*-jianying-*`/`run-jianying-task` UI 自动化命令）。
 - `video-agent-mcp` → `video_agent.mcp.server:main`（FastMCP stdio 服务器，核心交付物）。
 
 ### 危险 / 门控测试
@@ -81,7 +81,7 @@ CLI 入口（定义于 `pyproject.toml`）：
   - `ffmpeg/` — `render_preview`、`extract_keyframe`。
   - `jianying/` — 剪映集成。**剪映 10.7 草稿已加密**，直接写草稿会产生损坏工程。已验证的路径是"导入包 + 原生草稿 + UI 自动化"（`prepare_import_package` → 用户打开真实草稿 → `pywinauto` UI 自动化导入媒体/字幕并组装时间线）。任务可恢复，并带逐步骤结构化证据。剪映不暴露稳定的当前草稿标识，因此清空/覆盖时间线属于需要用户显式确认的高风险操作（CLI/任务要求用户传入 `project_name`）。
   - `models/` — `faster-whisper` 转录器、OpenAI 兼容视觉分析器。
-- `mcp/` — `server.py` 是 FastMCP 服务器，注册约 17 个工具（`project_*`、`material_search`、`style_*`、`edit_*`、`task_*`）。它持有持久化辅助函数、异步任务管理，以及全部安全/授权校验。`jianying_tools.py` 包含 `edit_export_jianying`。
+- `mcp/` — `server.py` 是 FastMCP 服务器，注册约 18 个工具（`project_*`、`material_search`、`style_*`、`edit_*`、`task_*`）。它持有持久化辅助函数、异步任务管理，以及全部安全/授权校验。`jianying_tools.py` 包含 `edit_export_jianying`。
 - `security/` — 路径授权（`validate_project_directories`、`_require_within`）、敏感信息脱敏、安全事件。
 - `storage/sqlite.py` — `SQLiteRecordStore`，本地记录存储（支持从旧版 JSON 安全迁移并保留备份）。
 - `config.py` — `TrialConfig`/`TrialMode`（offline / local_model / cloud_model），信任/权限模型。

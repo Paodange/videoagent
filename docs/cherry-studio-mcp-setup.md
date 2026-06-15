@@ -53,7 +53,7 @@ uv run video-agent-mcp
 
 准备一个只包含少量测试视频的素材目录，例如 `C:\VideoAgentTest\materials`，并创建空输出目录 `C:\VideoAgentTest\output`。
 
-1. 在 Cherry Studio 中确认 `video-agent` 已连接，并能看到以下 17 个工具：`project_create`、`project_update`、`project_scan_materials`、`project_analyze_materials`、`project_get_analysis_report`、`project_analyze_finished_videos`、`project_get_finished_video_report`、`project_learn_style`、`style_get`、`style_list`、`style_revise`、`material_search`、`edit_create`、`edit_render_preview`、`edit_export_jianying`、`task_get_status`、`task_cancel`。
+1. 在 Cherry Studio 中确认 `video-agent` 已连接，并能看到以下 18 个工具：`project_create`、`project_update`、`project_scan_materials`、`project_analyze_materials`、`project_get_analysis_report`、`project_analyze_finished_videos`、`project_get_finished_video_report`、`project_learn_style`、`style_get`、`style_list`、`style_revise`、`material_search`、`edit_create`、`edit_revise`、`edit_render_preview`、`edit_export_jianying`、`task_get_status`、`task_cancel`。
 2. 调用 `project_create`，参数示例：
 
 ```json
@@ -66,12 +66,14 @@ uv run video-agent-mcp
 
 3. 保存返回的 `project_id`，调用 `project_scan_materials`；工具会先返回 `queued`，使用 `task_get_status` 等待状态变为 `completed`，并确认 `result.count` 大于零。
 4. 使用同一 `project_id` 调用 `edit_create`，需求填写“将素材按顺序制作成短视频”；保存返回的 `edit_id`。
-5. 调用 `edit_render_preview`，使用 `task_get_status` 等待任务状态变为 `completed`。
-6. 使用返回的 `task_id` 调用 `task_get_status`，确认状态与结果一致。
-7. 在输出目录打开 `<edit_id>-preview.mp4`，检查片段顺序、画面和总时长。
-8. 检查 `VIDEO_AGENT_DATA_DIR` 下已生成 `records.sqlite3` 数据库。
+5. 调用 `edit_revise`，使用删除、调序、裁剪或可信片段替换操作修改粗剪；保存新返回的 `edit_id`，并确认原剪辑仍可读取。
+6. 对修订后的 `edit_id` 调用 `edit_render_preview`，使用 `task_get_status` 等待任务状态变为 `completed`。
+7. 使用返回的 `task_id` 调用 `task_get_status`，确认状态与结果一致。
+8. 在输出目录打开 `<edit_id>-preview.mp4`，检查修订后的片段顺序、画面和总时长。
+9. 调用 `edit_export_jianying`，确认新版剪映返回导入包和待确认 CLI 参数；实际清空草稿仍需用户确认。
+10. 检查 `VIDEO_AGENT_DATA_DIR` 下已生成 `records.sqlite3` 数据库。
 
-首次验收通过标准：Cherry Studio 能完成“创建项目 -> 扫描素材 -> 创建粗剪 -> 渲染预览 -> 查询任务”闭环。
+首次验收通过标准：Cherry Studio 能完成“创建项目 -> 扫描和分析素材 -> 创建粗剪 -> 修订粗剪 -> 渲染预览 -> 导出剪映”闭环。
 
 ## 真实宿主验收记录
 
@@ -79,7 +81,7 @@ uv run video-agent-mcp
 
 - 通过 `cherrystudio://mcp/install` 导入 stdio 配置，并完成外部 MCP 信任确认。
 - Cherry Studio 成功启动 `uv --directory C:\Project\SuperAgent run video-agent-mcp`。
-- MCP 设置页成功加载当时 M2 的 7 个工具及其参数结构；当前服务已注册 17 个工具，新增工具尚未记录 Cherry Studio 全流程真实宿主验收。
+- MCP 设置页成功加载当时 M2 的 7 个工具及其参数结构；当前服务已注册 18 个工具，新增工具尚未记录 Cherry Studio 全流程真实宿主验收。
 - 通过 Cherry Studio 本地 MCP 代理完成 `initialize`、`tools/list` 和 `tools/call`。
 - `project_create` 返回 `isError: false`，并在 `.video-agent-data\records.sqlite3` 持久化项目记录。
 - 配置新的模型 API Key 后，DeepSeek 模型普通推理通过，并能根据自然语言主动生成 `project_create` 工具调用。
@@ -88,14 +90,17 @@ uv run video-agent-mcp
 
 Cherry Studio 动态新增 MCP 后，本地 `/v1/mcps` API 可能暂时不显示新服务；正常重启 Cherry Studio 后会完成同步，不影响设置页直接连接。
 
+2026-06-15 已通过 Cherry Studio 本地 MCP 代理完成 18 个工具加载及完整粗剪闭环验收，包括扫描、分析、搜索、创建粗剪、修订粗剪、渲染新旧预览和生成剪映导入包。验收记录见 [MVP 真实宿主验收报告](mvp-host-validation-report.md)。
+
 ## 当前限制
 
 - 扫描和渲染使用进程内异步线程池；服务退出后不会恢复未完成任务。
 - `material_search` 对片段转录、视觉摘要、标签和素材路径执行本地确定性关键词检索；尚无向量或模型语义片段检索。
 - `edit_create` 可使用可信片段边界和可选 `style_id`/`style_version`；whole-material 选材可配置模型排序，并在不可用时诚实回退关键词排序。
+- `edit_revise` 仅支持单视频轨粗剪的删除、调序、裁剪和可信片段替换；每次修订创建新剪辑并保留原版本。
 - Whisper、视觉模型和 PySceneDetect 为可选能力；不可用时素材分析报告会明确标记降级或失败，仅在 PySceneDetect 可用时产生可信历史节奏指标。
 - 历史成片授权与确定性分析、画像版本化学习/查看/列表/修订已提供；画像可应用画幅、目标时长、镜头节奏和开场节奏，字幕、音乐、转场和调色仍 unavailable。
-- M5 安全基线正在开发，尚未提供安装程序或打包版本。
+- 已提供 Windows 安装程序和首次配置向导；正式公开分发前仍需代码签名和更多干净环境验证。
 - 当前使用本地 SQLite 原子持久化；后台任务仍由单个 MCP Server 进程执行，不支持跨进程任务重放。
 - `edit_export_jianying` 只生成安全导入包；会清空时间线的 UI 自动化必须由用户确认后通过 CLI 执行。
 - 已固化项目素材与输出目录授权，并校验记录篡改、素材引用越权、输出路径越权和符号链接逃逸。

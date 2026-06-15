@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import platform
-import shutil
 import subprocess
 import sys
+from video_agent.runtime import resolve_executable
 from dataclasses import asdict, dataclass
 
 
@@ -57,7 +57,7 @@ def _dependency_status(name: str) -> DependencyStatus:
     返回:
         指定命令的检测结果。
     """
-    path = shutil.which(name)
+    path = resolve_executable(name)
     if path is None:
         return DependencyStatus(name=name, available=False, path=None, version=None)
 

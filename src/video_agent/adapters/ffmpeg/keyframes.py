@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import shutil
 import subprocess
 from pathlib import Path
+from video_agent.runtime import resolve_executable
 
 
 class KeyframeExtractionError(RuntimeError):
@@ -25,7 +25,7 @@ def extract_keyframe(source: Path, at_ms: int, output: Path) -> Path:
         OSError: 输出目录无法创建时抛出。
     """
     source, output = source.resolve(), output.resolve()
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_executable("ffmpeg")
     if not source.is_file():
         raise KeyframeExtractionError(f"视频文件不存在: {source}")
     if at_ms < 0:

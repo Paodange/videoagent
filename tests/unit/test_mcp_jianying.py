@@ -4,6 +4,8 @@ import asyncio
 from pathlib import Path
 
 from video_agent.mcp import jianying_tools, server
+from video_agent.adapters.jianying.direct_draft import DirectDraftWriter
+from video_agent.adapters.jianying.version import JianyingVersionInfo
 
 
 def _create_edit(tmp_path: Path, monkeypatch) -> tuple[dict, dict]:
@@ -149,10 +151,6 @@ def test_server_registers_jianying_export_tool() -> None:
     tools = asyncio.run(server.mcp.list_tools())
 
     assert "edit_export_jianying" in {tool.name for tool in tools}
-
-
-from video_agent.adapters.jianying.version import JianyingVersionInfo
-from video_agent.adapters.jianying.direct_draft import DirectDraftWriter
 
 
 def _legacy_version_info() -> JianyingVersionInfo:
