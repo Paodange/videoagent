@@ -21,6 +21,11 @@ from video_agent.runtime import (
 
 
 BAILIAN_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+MIMO_BASE_URL = "https://api.xiaomimimo.com/v1"
+OFFLINE_PROVIDER = "完全本地，不使用云端 AI"
+BAILIAN_PROVIDER = "阿里云百炼（推荐）"
+MIMO_PROVIDER = "小米 MiMo"
+PROVIDER_OPTIONS = (OFFLINE_PROVIDER, BAILIAN_PROVIDER, MIMO_PROVIDER)
 WHISPER_OPTIONS = {
     "暂不启用": None,
     "标准识别（推荐，约 500MB）": "small",
@@ -52,13 +57,26 @@ def provider_defaults(provider: str) -> dict[str, str | None]:
     返回:
         文本与视觉模型地址及模型名称。
     """
-    if provider == "阿里云百炼（推荐）":
+    if provider == BAILIAN_PROVIDER:
         return {
+            "provider_id": "bailian",
             "base_url": BAILIAN_BASE_URL,
             "model": "qwen-plus",
             "vision_model": "qwen-vl-plus",
         }
-    return {"base_url": None, "model": None, "vision_model": None}
+    if provider == MIMO_PROVIDER:
+        return {
+            "provider_id": "mimo",
+            "base_url": MIMO_BASE_URL,
+            "model": "mimo-v2.5-pro",
+            "vision_model": "mimo-v2.5-pro",
+        }
+    return {
+        "provider_id": "none",
+        "base_url": None,
+        "model": None,
+        "vision_model": None,
+    }
 
 
 def build_desktop_config(
@@ -85,7 +103,7 @@ def build_desktop_config(
     """
     if not materials_dir.strip() or not output_dir.strip():
         raise ValueError("请选择素材文件夹和输出文件夹")
-    cloud_enabled = provider != "完全本地，不使用云端 AI"
+    cloud_enabled = provider != OFFLINE_PROVIDER
     if cloud_enabled and not api_key.strip():
         raise ValueError("使用云端 AI 时需要填写 API Key")
     defaults = provider_defaults(provider)
@@ -94,7 +112,7 @@ def build_desktop_config(
         materials_dir=Path(materials_dir),
         output_dir=Path(output_dir),
         mode="cloud_model" if cloud_enabled else "offline",
-        provider="bailian" if cloud_enabled else "none",
+        provider=defaults["provider_id"],
         model_base_url=defaults["base_url"] if cloud_enabled else None,
         model_api_key=key,
         model=defaults["model"] if cloud_enabled else None,
@@ -106,11 +124,12 @@ def build_desktop_config(
     )
 
 
-def test_cloud_connection(api_key: str) -> str:
-    """测试阿里云百炼 OpenAI-compatible 文本模型连接。
+def test_cloud_connection(provider: str, api_key: str) -> str:
+    """测试所选云供应商的 OpenAI-compatible 文本模型连接。
 
     参数:
-        api_key: 用户填写的百炼 API Key。
+        provider: 用户选择的云模型供应商。
+        api_key: 用户填写的云模型 API Key。
 
     返回:
         连接成功说明。
@@ -121,14 +140,17 @@ def test_cloud_connection(api_key: str) -> str:
     """
     if not api_key.strip():
         raise ValueError("请先填写 API Key")
+    defaults = provider_defaults(provider)
+    if not defaults["base_url"] or not defaults["model"]:
+        raise ValueError("请先选择云模型供应商")
     payload = {
-        "model": "qwen-plus",
+        "model": defaults["model"],
         "temperature": 0,
         "max_tokens": 8,
         "messages": [{"role": "user", "content": "仅回复 OK"}],
     }
     request = urllib.request.Request(
-        f"{BAILIAN_BASE_URL}/chat/completions",
+        f"{defaults['base_url']}/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Authorization": f"Bearer {api_key.strip()}",
@@ -142,7 +164,7 @@ def test_cloud_connection(api_key: str) -> str:
         if not result["choices"][0]["message"]["content"]:
             raise KeyError("empty content")
     except (OSError, urllib.error.URLError, KeyError, ValueError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"百炼连接测试失败: {error}") from error
+        raise RuntimeError(f"{provider}连接测试失败: {error}") from error
     return "连接成功，可以使用云端素材理解。"
 
 
@@ -199,7 +221,7 @@ class SetupWizard:
         self.root.configure(background="#f3f3f3")
         self.materials = StringVar()
         self.output = StringVar()
-        self.provider = StringVar(value="完全本地，不使用云端 AI")
+        self.provider = StringVar(value=OFFLINE_PROVIDER)
         self.api_key = StringVar()
         self.whisper = StringVar(value="暂不启用")
         self.status = StringVar(value="准备配置 SuperAgent")
@@ -216,9 +238,8 @@ class SetupWizard:
             return
         self.materials.set(str(existing.materials_dir))
         self.output.set(str(existing.output_dir))
-        self.provider.set(
-            "阿里云百炼（推荐）" if existing.provider == "bailian" else "完全本地，不使用云端 AI"
-        )
+        provider_labels = {"bailian": BAILIAN_PROVIDER, "mimo": MIMO_PROVIDER}
+        self.provider.set(provider_labels.get(existing.provider, OFFLINE_PROVIDER))
         self.api_key.set(existing.model_api_key or "")
         configured_name = Path(existing.whisper_model).name if existing.whisper_model else None
         matching = next(
@@ -253,13 +274,13 @@ class SetupWizard:
         provider = ttk.Combobox(
             ai,
             textvariable=self.provider,
-            values=("完全本地，不使用云端 AI", "阿里云百炼（推荐）"),
+            values=PROVIDER_OPTIONS,
             state="readonly",
             width=34,
         )
         provider.grid(row=0, column=1, sticky="ew", pady=5)
         provider.bind("<<ComboboxSelected>>", lambda _event: self._provider_changed())
-        ttk.Label(ai, text="百炼 API Key").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
+        ttk.Label(ai, text="模型 API Key").grid(row=1, column=0, sticky="w", padx=(0, 12), pady=5)
         self.api_entry = ttk.Entry(ai, textvariable=self.api_key, show="*", width=38)
         self.api_entry.grid(row=1, column=1, sticky="ew", pady=5)
         self.test_button = ttk.Button(ai, text="测试连接", command=self._test_connection)
@@ -320,19 +341,20 @@ class SetupWizard:
 
     def _provider_changed(self) -> None:
         """根据供应商选项切换 API Key 输入状态。"""
-        enabled = self.provider.get() != "完全本地，不使用云端 AI"
+        enabled = self.provider.get() != OFFLINE_PROVIDER
         self.api_entry.configure(state="normal" if enabled else "disabled")
         self.test_button.configure(state="normal" if enabled else "disabled")
 
     def _test_connection(self) -> None:
         """在后台测试云模型连接并更新状态。"""
-        self.status.set("正在测试百炼连接...")
+        provider = self.provider.get()
+        self.status.set(f"正在测试 {provider} 连接...")
         self.test_button.configure(state="disabled")
 
         def run() -> None:
             """执行连接测试并安全回到 Tk 主线程更新界面。"""
             try:
-                message = test_cloud_connection(self.api_key.get())
+                message = test_cloud_connection(provider, self.api_key.get())
                 self.root.after(0, lambda text=message: self.status.set(text))
             except Exception as error:
                 error_text = str(error)

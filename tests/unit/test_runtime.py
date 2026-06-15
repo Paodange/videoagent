@@ -1,5 +1,7 @@
 from pathlib import Path
+import json
 import os
+from unittest.mock import MagicMock
 
 from video_agent.runtime import (
     DesktopConfig,
@@ -9,9 +11,12 @@ from video_agent.runtime import (
     save_desktop_config,
 )
 from video_agent.setup_wizard import (
+    BAILIAN_PROVIDER,
+    MIMO_PROVIDER,
     build_desktop_config,
     configured_whisper_model,
     provider_defaults,
+    test_cloud_connection as check_cloud_connection,
 )
 
 
@@ -20,7 +25,7 @@ def test_bailian_wizard_config_enables_separate_text_and_visual_models() -> None
     config = build_desktop_config(
         "C:/materials",
         "C:/output",
-        "阿里云百炼（推荐）",
+        BAILIAN_PROVIDER,
         "secret",
         "标准识别（推荐，约 500MB）",
     )
@@ -29,7 +34,58 @@ def test_bailian_wizard_config_enables_separate_text_and_visual_models() -> None
     assert config.model == "qwen-plus"
     assert config.vision_model == "qwen-vl-plus"
     assert config.whisper_model == "small"
-    assert provider_defaults("阿里云百炼（推荐）")["base_url"]
+    assert provider_defaults(BAILIAN_PROVIDER)["base_url"]
+
+
+def test_mimo_wizard_config_uses_multimodal_model() -> None:
+    """验证小米 MiMo 预设同时配置文本与视觉分析模型。"""
+    config = build_desktop_config(
+        "C:/materials",
+        "C:/output",
+        MIMO_PROVIDER,
+        "secret",
+        "暂不启用",
+    )
+
+    assert config.provider == "mimo"
+    assert config.model_base_url == "https://api.xiaomimimo.com/v1"
+    assert config.model == "mimo-v2.5-pro"
+    assert config.vision_model == "mimo-v2.5-pro"
+    assert config.allow_remote_visual_analysis is True
+
+
+def test_mimo_connection_uses_official_endpoint_and_model(monkeypatch) -> None:
+    """验证小米 MiMo 连接测试请求官方端点及预设模型。
+
+    参数:
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    response = MagicMock()
+    response.read.return_value = b'{"choices":[{"message":{"content":"OK"}}]}'
+    response.__enter__.return_value = response
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        """记录连接测试请求并返回模拟响应。
+
+        参数:
+            request: 待发送的 HTTP 请求。
+            timeout: 请求超时秒数。
+
+        返回:
+            可用作上下文管理器的模拟响应。
+        """
+        captured["request"] = request
+        captured["timeout"] = timeout
+        return response
+
+    monkeypatch.setattr("video_agent.setup_wizard.urllib.request.urlopen", fake_urlopen)
+
+    assert check_cloud_connection(MIMO_PROVIDER, "secret") == "连接成功，可以使用云端素材理解。"
+    request = captured["request"]
+    assert request.full_url == "https://api.xiaomimimo.com/v1/chat/completions"
+    assert json.loads(request.data)["model"] == "mimo-v2.5-pro"
+    assert captured["timeout"] == 20
 
 
 def test_desktop_config_roundtrip_and_environment(tmp_path: Path, monkeypatch) -> None:

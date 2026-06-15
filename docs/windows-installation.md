@@ -5,7 +5,7 @@
 1. 双击 `SuperAgent-Setup-0.1.0.exe`，按安装向导完成安装。
 2. 安装完成后会自动打开首次配置向导。
 3. 选择素材目录和输出目录。
-4. 默认选择离线模式即可开始使用；需要云端视频分析时，可选择阿里云百炼并填写 API Key。
+4. 默认选择离线模式即可开始使用；需要云端视频分析时，可选择阿里云百炼或小米 MiMo 并填写 API Key。
 5. 按需要选择语音识别模型。SuperAgent 已内置 faster-whisper 运行环境，模型会在首次配置时在线下载。
 6. 完成配置后，在 Cherry Studio 中确认导入 SuperAgent MCP 服务。
 
@@ -27,7 +27,8 @@
 
 - 默认离线模式不会调用云模型。
 - 启用云端视觉分析后，会上传抽取的关键帧，不会上传完整视频文件。
-- 首批内置云模型预设为阿里云百炼：文本模型 `qwen-plus`，视觉模型 `qwen-vl-plus`。
+- 内置阿里云百炼预设：文本模型 `qwen-plus`，视觉模型 `qwen-vl-plus`。
+- 内置小米 MiMo 预设：文本和视觉分析均使用多模态模型 `mimo-v2.5-pro`。
 - faster-whisper 模型按需下载；`small` 约 500 MB，`large-v3-turbo` 约 1.6 GB。
 - 当前版本的云模型 API Key 保存在 `%LOCALAPPDATA%\SuperAgent\config.json`，尚未接入 Windows Credential Manager。
 
