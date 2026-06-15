@@ -25,6 +25,7 @@ def test_bailian_wizard_config_enables_separate_text_and_visual_models() -> None
     config = build_desktop_config(
         "C:/materials",
         "C:/output",
+        "",
         BAILIAN_PROVIDER,
         "secret",
         "标准识别（推荐，约 500MB）",
@@ -42,12 +43,14 @@ def test_mimo_wizard_config_uses_multimodal_model() -> None:
     config = build_desktop_config(
         "C:/materials",
         "C:/output",
+        "C:/finished",
         MIMO_PROVIDER,
         "secret",
         "暂不启用",
     )
 
     assert config.provider == "mimo"
+    assert config.finished_videos_dir == Path("C:/finished")
     assert config.model_base_url == "https://api.xiaomimimo.com/v1"
     assert config.model == "mimo-v2.5-pro"
     assert config.vision_model == "mimo-v2.5-pro"
@@ -100,9 +103,11 @@ def test_desktop_config_roundtrip_and_environment(tmp_path: Path, monkeypatch) -
     config = DesktopConfig(
         materials_dir=tmp_path / "materials",
         output_dir=tmp_path / "output",
+        finished_videos_dir=tmp_path / "finished",
         mode="offline",
         whisper_model="small",
     )
+    config.finished_videos_dir.mkdir()
 
     names = (
         "VIDEO_AGENT_DATA_DIR",
@@ -121,6 +126,9 @@ def test_desktop_config_roundtrip_and_environment(tmp_path: Path, monkeypatch) -
         assert applied is not None
         assert loaded.materials_dir.is_dir()
         assert loaded.output_dir.is_dir()
+        assert loaded.finished_videos_dir == (tmp_path / "finished").resolve()
+        trial = json.loads((local / "SuperAgent" / "trial.json").read_text(encoding="utf-8"))
+        assert str((tmp_path / "finished").resolve()) in trial["allowed_material_roots"]
         assert Path(os.environ["VIDEO_AGENT_DATA_DIR"]) == local / "SuperAgent" / "data"
         assert os.environ["VIDEO_AGENT_WHISPER_MODEL"] == "small"
     finally:

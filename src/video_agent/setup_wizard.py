@@ -7,7 +7,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from pathlib import Path
-from tkinter import BOTH, LEFT, RIGHT, StringVar, Tk, filedialog, messagebox
+from tkinter import BOTH, BOTTOM, LEFT, RIGHT, Canvas, StringVar, Tk, filedialog, messagebox
 from tkinter import ttk
 
 from video_agent.runtime import (
@@ -82,6 +82,7 @@ def provider_defaults(provider: str) -> dict[str, str | None]:
 def build_desktop_config(
     materials_dir: str,
     output_dir: str,
+    finished_videos_dir: str,
     provider: str,
     api_key: str,
     whisper_label: str,
@@ -91,6 +92,7 @@ def build_desktop_config(
     参数:
         materials_dir: 用户素材目录。
         output_dir: 用户输出目录。
+        finished_videos_dir: 可选历史成片目录。
         provider: 用户选择的云模型供应商。
         api_key: 可选云模型 API Key。
         whisper_label: 用户选择的语音识别档位。
@@ -111,6 +113,7 @@ def build_desktop_config(
     return DesktopConfig(
         materials_dir=Path(materials_dir),
         output_dir=Path(output_dir),
+        finished_videos_dir=Path(finished_videos_dir) if finished_videos_dir.strip() else None,
         mode="cloud_model" if cloud_enabled else "offline",
         provider=defaults["provider_id"],
         model_base_url=defaults["base_url"] if cloud_enabled else None,
@@ -216,11 +219,12 @@ class SetupWizard:
         """
         self.root = root
         self.root.title("SuperAgent 设置")
-        self.root.geometry("760x560")
-        self.root.minsize(700, 520)
+        self.root.geometry("780x560")
+        self.root.minsize(700, 500)
         self.root.configure(background="#f3f3f3")
         self.materials = StringVar()
         self.output = StringVar()
+        self.finished_videos = StringVar()
         self.provider = StringVar(value=OFFLINE_PROVIDER)
         self.api_key = StringVar()
         self.whisper = StringVar(value="暂不启用")
@@ -238,6 +242,9 @@ class SetupWizard:
             return
         self.materials.set(str(existing.materials_dir))
         self.output.set(str(existing.output_dir))
+        self.finished_videos.set(
+            str(existing.finished_videos_dir) if existing.finished_videos_dir else ""
+        )
         provider_labels = {"bailian": BAILIAN_PROVIDER, "mimo": MIMO_PROVIDER}
         self.provider.set(provider_labels.get(existing.provider, OFFLINE_PROVIDER))
         self.api_key.set(existing.model_api_key or "")
@@ -254,8 +261,29 @@ class SetupWizard:
         style.theme_use("vista")
         style.configure("Title.TLabel", font=("Segoe UI", 22, "bold"), background="#f3f3f3")
         style.configure("Sub.TLabel", font=("Segoe UI", 10), background="#f3f3f3")
-        outer = ttk.Frame(self.root, padding=28)
-        outer.pack(fill=BOTH, expand=True)
+        shell = ttk.Frame(self.root, padding=(28, 20, 28, 20))
+        shell.pack(fill=BOTH, expand=True)
+        actions = ttk.Frame(shell)
+        actions.pack(side=BOTTOM, fill="x", pady=(14, 0))
+        ttk.Label(actions, textvariable=self.status).pack(side=LEFT)
+        ttk.Button(actions, text="保存并接入 Cherry Studio", command=self._save).pack(side=RIGHT)
+
+        canvas = Canvas(shell, background="#f3f3f3", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(shell, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=RIGHT, fill="y")
+        canvas.pack(fill=BOTH, expand=True)
+        outer = ttk.Frame(canvas)
+        content_window = canvas.create_window((0, 0), window=outer, anchor="nw")
+        outer.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(content_window, width=event.width),
+        )
+
         ttk.Label(outer, text="欢迎使用 SuperAgent", style="Title.TLabel").pack(anchor="w")
         ttk.Label(
             outer,
@@ -267,6 +295,11 @@ class SetupWizard:
         paths.pack(fill="x", pady=6)
         self._path_row(paths, "素材文件夹", self.materials, 0)
         self._path_row(paths, "输出文件夹", self.output, 1)
+        self._path_row(paths, "历史成片文件夹（可选）", self.finished_videos, 2)
+        ttk.Label(
+            paths,
+            text="用于学习你已有视频的画幅、时长和剪辑节奏，不会写入或修改。",
+        ).grid(row=3, column=1, columnspan=2, sticky="w", pady=(0, 4))
 
         ai = ttk.LabelFrame(outer, text=" 2. AI 素材理解 ", padding=14)
         ai.pack(fill="x", pady=6)
@@ -305,10 +338,6 @@ class SetupWizard:
         self.download_button.grid(row=0, column=2, padx=(10, 0))
         speech.columnconfigure(1, weight=1)
 
-        actions = ttk.Frame(outer)
-        actions.pack(fill="x", pady=(18, 4))
-        ttk.Label(actions, textvariable=self.status).pack(side=LEFT)
-        ttk.Button(actions, text="保存并接入 Cherry Studio", command=self._save).pack(side=RIGHT)
         self._provider_changed()
 
     def _path_row(self, parent: ttk.LabelFrame, label: str, variable: StringVar, row: int) -> None:
@@ -399,6 +428,7 @@ class SetupWizard:
             config = build_desktop_config(
                 self.materials.get(),
                 self.output.get(),
+                self.finished_videos.get(),
                 self.provider.get(),
                 self.api_key.get(),
                 self.whisper.get(),

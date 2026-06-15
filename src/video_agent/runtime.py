@@ -16,6 +16,7 @@ class DesktopConfig(BaseModel):
 
     materials_dir: Path
     output_dir: Path
+    finished_videos_dir: Path | None = None
     mode: str = "offline"
     provider: str = "none"
     model_base_url: str | None = None
@@ -91,9 +92,22 @@ def save_desktop_config(config: DesktopConfig, path: Path | None = None) -> Path
     """
     materials = config.materials_dir.expanduser().resolve()
     output = config.output_dir.expanduser().resolve()
+    finished = (
+        config.finished_videos_dir.expanduser().resolve()
+        if config.finished_videos_dir is not None
+        else None
+    )
     materials.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
-    normalized = config.model_copy(update={"materials_dir": materials, "output_dir": output})
+    if finished is not None and not finished.is_dir():
+        raise OSError(f"历史成片文件夹不存在或无法访问: {finished}")
+    normalized = config.model_copy(
+        update={
+            "materials_dir": materials,
+            "output_dir": output,
+            "finished_videos_dir": finished,
+        }
+    )
     target = path or desktop_config_path()
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(normalized.model_dump_json(indent=2), encoding="utf-8")
@@ -103,7 +117,9 @@ def save_desktop_config(config: DesktopConfig, path: Path | None = None) -> Path
         pass
     trial = {
         "mode": normalized.mode,
-        "allowed_material_roots": [str(materials)],
+        "allowed_material_roots": [
+            str(root) for root in (materials, finished) if root is not None
+        ],
         "allowed_output_roots": [str(output)],
         "allow_cloud_model": normalized.mode == "cloud_model",
         "allow_remote_visual_analysis": normalized.allow_remote_visual_analysis,
