@@ -53,7 +53,7 @@ uv run video-agent-mcp
 
 准备一个只包含少量测试视频的素材目录，例如 `C:\VideoAgentTest\materials`，并创建空输出目录 `C:\VideoAgentTest\output`。
 
-1. 在 Cherry Studio 中确认 `video-agent` 已连接，并能看到以下 18 个工具：`project_create`、`project_update`、`project_scan_materials`、`project_analyze_materials`、`project_get_analysis_report`、`project_analyze_finished_videos`、`project_get_finished_video_report`、`project_learn_style`、`style_get`、`style_list`、`style_revise`、`material_search`、`edit_create`、`edit_revise`、`edit_render_preview`、`edit_export_jianying`、`task_get_status`、`task_cancel`。
+1. 在 Cherry Studio 中确认 `video-agent` 已连接，并能看到以下 19 个工具：`project_create`、`project_update`、`project_scan_materials`、`project_analyze_materials`、`project_get_analysis_report`、`project_analyze_finished_videos`、`project_get_finished_video_report`、`project_learn_style`、`style_get`、`style_list`、`style_revise`、`material_search`、`edit_create`、`edit_create_logical`、`edit_revise`、`edit_render_preview`、`edit_export_jianying`、`task_get_status`、`task_cancel`。
 2. 调用 `project_create`，参数示例：
 
 ```json
@@ -81,7 +81,7 @@ uv run video-agent-mcp
 
 - 通过 `cherrystudio://mcp/install` 导入 stdio 配置，并完成外部 MCP 信任确认。
 - Cherry Studio 成功启动 `uv --directory C:\Project\SuperAgent run video-agent-mcp`。
-- MCP 设置页成功加载当时 M2 的 7 个工具及其参数结构；当前服务已注册 18 个工具，新增工具尚未记录 Cherry Studio 全流程真实宿主验收。
+- MCP 设置页成功加载当时 M2 的 7 个工具及其参数结构；当前服务已注册 19 个工具，`edit_create_logical` 尚未记录 Cherry Studio 全流程真实宿主验收。
 - 通过 Cherry Studio 本地 MCP 代理完成 `initialize`、`tools/list` 和 `tools/call`。
 - `project_create` 返回 `isError: false`，并在 `.video-agent-data\records.sqlite3` 持久化项目记录。
 - 配置新的模型 API Key 后，DeepSeek 模型普通推理通过，并能根据自然语言主动生成 `project_create` 工具调用。
@@ -97,6 +97,7 @@ Cherry Studio 动态新增 MCP 后，本地 `/v1/mcps` API 可能暂时不显示
 - 扫描和渲染使用进程内异步线程池；服务退出后不会恢复未完成任务。
 - `material_search` 对片段转录、视觉摘要、标签和素材路径执行本地确定性关键词检索；尚无向量或模型语义片段检索。
 - `edit_create` 可使用可信片段边界和可选 `style_id`/`style_version`；whole-material 选材可配置模型排序，并在不可用时诚实回退关键词排序。
+- `edit_create_logical` 要求可靠逐句转录，输出完整句视频片段、逐片段原声和重映射字幕；模型不可用时诚实回退确定性规划。
 - `edit_revise` 仅支持单视频轨粗剪的删除、调序、裁剪和可信片段替换；每次修订创建新剪辑并保留原版本。
 - Whisper、视觉模型和 PySceneDetect 为可选能力；不可用时素材分析报告会明确标记降级或失败，仅在 PySceneDetect 可用时产生可信历史节奏指标。
 - 历史成片授权与确定性分析、画像版本化学习/查看/列表/修订已提供；画像可应用画幅、目标时长、镜头节奏和开场节奏，字幕、音乐、转场和调色仍 unavailable。

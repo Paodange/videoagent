@@ -27,6 +27,8 @@
 - 模型不可用或结果不合法时，自动回退到本地关键词排序。
 - 保存选材分数、原因、命中关键词和降级原因。
 - 支持对单视频轨粗剪执行删除、调序、裁剪和可信片段替换；修订生成新剪辑并保留原版本。
+- 新增普通话单人口播逻辑粗剪：保护完整句、确定性去重、叙事槽位规划、素材不足提示和最终字幕时间映射。
+- 逻辑粗剪要求素材分析已保存可靠逐句转录；模型不可用时按原始可信顺序保守降级，不伪造台词。
 - 使用 FFmpeg 渲染剪辑预览。
 
 ### 1.3 个人风格学习
@@ -48,7 +50,7 @@
 ### 1.4 剪映接入
 
 - 从统一时间线生成剪映导入包。
-- 导入包可包含标准化视频、背景音频和 SRT 字幕。
+- 2.0 导入包可包含独立视频片段、逐片段原声和 SRT 字幕；传统背景音频仍兼容。
 - 支持通过 UI 自动化完成：
   - 打开指定剪映草稿。
   - 导入媒体和字幕。
@@ -128,7 +130,7 @@ uv run video-agent doctor --json
 }
 ```
 
-修改配置后，重启或重新连接 Cherry Studio 中的 `video-agent` MCP Server。正常情况下可以看到 18 个工具。
+修改配置后，重启或重新连接 Cherry Studio 中的 `video-agent` MCP Server。正常情况下可以看到 19 个工具。
 
 ### 4.2 最短可用流程
 
@@ -142,7 +144,8 @@ uv run video-agent doctor --json
 2. `project_scan_materials`
 3. `task_get_status`
 4. `edit_create`
-5. `edit_revise`
+5. `edit_create_logical`
+6. `edit_revise`
 6. `edit_render_preview`
 7. `task_get_status`
 
@@ -158,7 +161,8 @@ uv run video-agent doctor --json
 4. `project_get_analysis_report`：查看能力状态、失败和限制。
 5. `material_search`：搜索相关素材片段。
 6. `edit_create`：根据自然语言需求创建片段级剪辑。
-7. `edit_revise`：根据预览反馈删除、调序、裁剪或替换片段。
+7. `edit_create_logical`：使用逐句转录创建完整句保护、去重并带字幕轨的逻辑口播剪辑。
+8. `edit_revise`：根据预览反馈删除、调序、裁剪或替换片段。
 8. `edit_render_preview`：渲染修订后的预览。
 
 `project_analyze_materials` 的常用参数：
@@ -347,6 +351,7 @@ uv run video-agent --help
 | `style_revise` | 修订或禁用风格规则 |
 | `material_search` | 搜索可信素材片段 |
 | `edit_create` | 创建基础或风格化剪辑 |
+| `edit_create_logical` | 创建完整句保护、去重、叙事规划和字幕同步的普通话口播剪辑 |
 | `edit_revise` | 创建保留原版本的受控剪辑修订 |
 | `edit_render_preview` | 异步渲染预览 |
 | `edit_export_jianying` | 生成剪映导入包 |
@@ -370,4 +375,5 @@ uv run video-agent --help
 - M5 已完成试用目录权限、云模型授权、敏感信息脱敏、环境诊断、数据库备份和恢复基础。
 - 当前自动化测试基线：`241 passed, 3 skipped`。
 - Cherry Studio `1.9.11` 已完成包含素材分析、粗剪修订、预览和剪映导入包生成的完整粗剪闭环真实宿主验收。
+- `edit_create_logical` 与剪映 2.0 可编辑导入包已完成自动化测试，尚未完成 Cherry Studio 与真实剪映 10.7 多片段桌面验收。
 - 已完成 Windows 安装程序、首次配置向导、内置 FFmpeg 和安装/卸载冒烟验证。

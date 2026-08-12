@@ -24,6 +24,7 @@
 - 历史成片目录授权、确定性分析和报告 MCP
 - `edit_create(style_id/style_version)` 应用画幅、目标时长、镜头节奏和开场节奏
 - `edit_revise` 受控删除、调序、裁剪和可信片段替换，并保留原剪辑
+- `edit_create_logical` 完整句保护、确定性去重、叙事规划、字幕映射和素材不足提示
 
 验证命令：
 
@@ -163,7 +164,7 @@ M1 只有满足以下条件才算完成：
 - `edit_render_preview`
 - `task_get_status`
 
-当前使用本地 SQLite 原子持久化，并会在首次启动时安全迁移和保留旧目录 JSON 备份；素材扫描和预览渲染已通过进程内线程池异步执行，并支持状态查询和取消请求。MCP Server 重启后会将遗留执行态任务安全收口为 `interrupted` 或 `cancelled`，不会假装继续执行。`edit_create` 已支持可配置 OpenAI-compatible 模型语义排序，严格校验模型候选 ID、分数和理由；未配置或调用失败时会记录原因并回退关键词排序。跨进程任务重放和自动重试尚未实现。
+当前使用本地 SQLite 原子持久化，并会在首次启动时安全迁移和保留旧目录 JSON 备份；素材扫描和预览渲染已通过进程内线程池异步执行，并支持状态查询和取消请求。MCP Server 重启后会将遗留执行态任务安全收口为 `interrupted` 或 `cancelled`，不会假装继续执行。`edit_create` 已支持可配置 OpenAI-compatible 模型语义排序；`edit_create_logical` 只允许模型选择服务端可信完整句候选，模型不可用或结果非法时回退确定性规划。跨进程任务重放和自动重试尚未实现。
 
 M2 的首个用户闭环是：
 
@@ -253,6 +254,8 @@ uv run video-agent-mcp
 Cherry Studio 接入配置与首次真实验收步骤见 `docs/cherry-studio-mcp-setup.md`，可直接使用 `examples/cherry-studio-mcp.json`。
 
 Cherry Studio `1.9.11` 已完成 18 个工具加载及扫描、分析、搜索、创建粗剪、修订粗剪、渲染新旧预览和生成剪映导入包的完整粗剪闭环真实宿主验收。
+
+当前服务新增第 19 个工具 `edit_create_logical`。其完整句、去重、规划、字幕和剪映 2.0 导入包已通过自动化测试；Cherry Studio 与真实剪映 10.7 多片段组装仍需单独验收，不能沿用上述 18 工具验收结论。
 
 当前限制：
 
