@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
-from pathlib import Path
+
+import pytest
 
 from video_agent.mcp import server
 from video_agent.media.probe import MediaInfo, MediaStream
@@ -302,6 +304,85 @@ def test_edit_create_uses_and_persists_requirement_selection(
     assert persisted["fallback_reason"] == "模型网关未配置"
 
 
+def test_edit_create_logical_builds_complete_sentence_video_and_subtitles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证逻辑粗剪按完整句生成同步视频轨、原声和字幕轨。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    source = materials / "speech.mp4"
+    source.write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    server._write(
+        "material_transcripts",
+        {
+            "id": material["id"],
+            "project_id": project["id"],
+            "material_id": material["id"],
+            "spans": [
+                {"start_ms": 0, "end_ms": 800, "text": "为什么混剪会乱？"},
+                {"start_ms": 900, "end_ms": 1700, "text": "因为没有保护完整句。"},
+                {"start_ms": 1800, "end_ms": 2600, "text": "所以要先规划逻辑。"},
+            ],
+        },
+    )
+
+    edit = server.edit_create_logical(
+        project["id"], "解释如何让混剪更连贯", target_duration_ms=3000
+    )
+
+    tracks = {track["type"]: track for track in edit["timeline"]["tracks"]}
+    assert edit["planning_method"] == "deterministic_fallback"
+    assert [clip["source_start_ms"] for clip in tracks["video"]["clips"]] == [0, 900, 1800]
+    assert all(clip["include_source_audio"] for clip in tracks["video"]["clips"])
+    assert [clip["text"] for clip in tracks["subtitle"]["clips"]] == [
+        "为什么混剪会乱？",
+        "因为没有保护完整句。",
+        "所以要先规划逻辑。",
+    ]
+    assert [clip["timeline_start_ms"] for clip in tracks["subtitle"]["clips"]] == [
+        0,
+        800,
+        1600,
+    ]
+    assert [item["role"] for item in edit["selection_evidence"]] == [
+        "hook",
+        "point",
+        "conclusion",
+    ]
+
+
+def test_edit_create_logical_requires_trusted_transcripts(tmp_path: Path, monkeypatch) -> None:
+    """验证没有逐句转录时拒绝伪造逻辑口播剪辑。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+
+    异常:
+        ValueError: 项目没有可靠逐句转录时抛出。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+
+    with pytest.raises(ValueError, match="逐句转录"):
+        server.edit_create_logical(project["id"], "制作逻辑口播")
+
+
 def test_edit_create_uses_and_persists_model_semantic_selection(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -410,8 +491,9 @@ def test_server_registers_minimum_tools() -> None:
         "style_get",
         "style_list",
         "style_revise",
-        "edit_create",
-        "edit_revise",
+            "edit_create",
+            "edit_create_logical",
+            "edit_revise",
         "edit_export_jianying",
         "edit_render_preview",
         "task_cancel",

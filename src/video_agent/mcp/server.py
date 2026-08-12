@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
-from ipaddress import ip_address
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from hashlib import sha256
+from ipaddress import ip_address
 from pathlib import Path
 from threading import RLock
 from typing import Callable
@@ -39,21 +39,31 @@ from video_agent.analysis.finished import (
 )
 from video_agent.analysis.interfaces import (
     CapabilityUnavailableError,
-    TranscriptSpan,
     Transcriber,
+    TranscriptSpan,
     VisualAnalyzer,
 )
 from video_agent.config import TrialConfig, TrialMode, load_trial_config
 from video_agent.editing import (
+    LogicalEditPlan,
+    NarrativeRole,
+    NarrativeSlot,
+    SpeechPassage,
+    build_deterministic_narrative_plan,
+    build_speech_passages,
+    build_speech_sentences,
+    deduplicate_passages,
     parse_revision_operations,
     revise_video_timeline,
     search_segments,
     select_materials_with_fallback,
+    validate_passage_sequence,
 )
-from video_agent.media.probe import probe_media
 from video_agent.mcp.jianying_tools import edit_export_jianying
+from video_agent.media.probe import probe_media
 from video_agent.models import ModelGatewayConfig, OpenAICompatibleModelGateway
 from video_agent.projects import FinishedVideoReport
+from video_agent.runtime import apply_desktop_environment
 from video_agent.security import REDACTED, redact, validate_project_directories
 from video_agent.storage import SQLiteRecordStore
 from video_agent.styles import (
@@ -65,8 +75,6 @@ from video_agent.styles import (
     revise_style_profile,
 )
 from video_agent.timeline import Canvas, Clip, Timeline, Track, TrackType
-from video_agent.runtime import apply_desktop_environment
-
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | {".mp3", ".wav", ".m4a", ".jpg", ".jpeg", ".png"}
@@ -751,6 +759,7 @@ def _clear_material_analysis(
             keyframe = _require_within(Path(keyframe_path), analysis_dir)
             keyframe.unlink(missing_ok=True)
         _delete("material_segments", record["id"])
+    _delete("material_transcripts", material_id)
     material_dir = _require_within(analysis_dir / material_id, analysis_dir)
     if material_dir.is_dir():
         for path in sorted(
@@ -1275,6 +1284,18 @@ def project_analyze_materials(
                 else:
                     try:
                         transcript_spans = transcriber.transcribe(source)
+                        _write(
+                            "material_transcripts",
+                            {
+                                "id": material_id,
+                                "project_id": project_id,
+                                "material_id": material_id,
+                                "spans": [
+                                    span.model_dump(mode="json")
+                                    for span in transcript_spans
+                                ],
+                            },
+                        )
                         transcription_capability = AnalysisCapabilityState(
                             capability=AnalysisCapability.TRANSCRIPTION,
                             status=CapabilityStatus.AVAILABLE,
@@ -2214,6 +2235,221 @@ def edit_create(
             if profile and plan
             else None
         ),
+        "timeline": timeline.model_dump(mode="json"),
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    _write("edit_authorizations", {"id": edit["id"], "project_id": project_id})
+    return _write("edits", edit)
+
+
+def _model_logical_plan(
+    passages: list[SpeechPassage],
+    requirement: str,
+    target_duration_ms: int,
+    gateway: OpenAICompatibleModelGateway,
+) -> LogicalEditPlan:
+    """使用严格模型协议构建并再次校验逻辑口播计划。
+
+    参数:
+        passages: 已完成完整句保护的可信候选。
+        requirement: 用户的自然语言成片需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        gateway: 已授权的 OpenAI-compatible 模型网关。
+
+    返回:
+        仅引用可信候选且通过本地硬约束校验的逻辑计划。
+
+    异常:
+        ValueError: 模型选择复用句子、首段依赖上文或总时长非法时抛出。
+        ModelGatewayError: 模型请求或结构化结果不符合协议时抛出。
+    """
+    deduplicated = deduplicate_passages(passages)
+    passage_by_id = {item.id: item for item in deduplicated.passages}
+    result = gateway.plan_narrative(
+        requirement,
+        target_duration_ms,
+        [
+            {
+                "id": item.id,
+                "text": item.text,
+                "duration_ms": item.duration_ms,
+                "leading_context_dependency": item.leading_context_dependency,
+            }
+            for item in deduplicated.passages
+        ],
+    )
+    selected = [passage_by_id[item["passage_id"]] for item in result["slots"]]
+    validate_passage_sequence(selected)
+    actual_duration_ms = sum(item.duration_ms for item in selected)
+    limitations = []
+    if actual_duration_ms > target_duration_ms:
+        limitations.append("为保护完整句，实际时长超过目标时长")
+    return LogicalEditPlan(
+        requirement=requirement,
+        target_duration_ms=target_duration_ms,
+        actual_duration_ms=actual_duration_ms,
+        slots=tuple(
+            NarrativeSlot(
+                role=NarrativeRole(item["role"]),
+                passage_id=item["passage_id"],
+                reason=item["reason"],
+            )
+            for item in result["slots"]
+        ),
+        deduplication_groups=deduplicated.groups,
+        missing_roles=tuple(NarrativeRole(item) for item in result["missing_roles"]),
+        reshoot_suggestions=tuple(result["reshoot_suggestions"]),
+        limitations=tuple(limitations),
+    )
+
+
+@mcp.tool()
+def edit_create_logical(
+    project_id: str,
+    requirement: str,
+    target_duration_ms: int = 60000,
+    max_passage_duration_ms: int = 15000,
+) -> dict:
+    """根据逐句转录创建完整句保护、去重且可解释的口播粗剪。
+
+    参数:
+        project_id: 剪辑所属项目 ID。
+        requirement: 用户的自然语言成片需求。
+        target_duration_ms: 目标成片时长，单位毫秒；完整句保护优先于目标时长。
+        max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
+
+    返回:
+        包含视频轨、字幕轨、叙事计划和选择证据的新剪辑记录。
+
+    异常:
+        ValueError: 项目、转录记录、时间范围或参数不可信时抛出。
+        OSError: 项目、素材或剪辑记录无法读写时抛出。
+    """
+    project = _authorized_project(project_id)
+    if not requirement.strip():
+        raise ValueError("requirement 不能为空")
+    if target_duration_ms <= 0 or max_passage_duration_ms <= 0:
+        raise ValueError("目标时长和候选段落时长必须大于零")
+    material_index = _read("materials", project_id)
+    materials_dir = Path(project["materials_dir"])
+    material_by_id = {
+        item["id"]: item
+        for item in material_index["materials"]
+        if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
+    }
+    sentences = []
+    for material_id, material in material_by_id.items():
+        try:
+            record = _read("material_transcripts", material_id)
+        except ValueError:
+            continue
+        if (
+            record.get("id") != material_id
+            or record.get("material_id") != material_id
+            or record.get("project_id") != project_id
+        ):
+            raise ValueError(f"素材转录记录归属已被篡改: {material_id}")
+        duration_ms = material.get("duration_ms")
+        spans = [TranscriptSpan.model_validate(item) for item in record.get("spans", [])]
+        if not isinstance(duration_ms, int) or any(span.end_ms > duration_ms for span in spans):
+            raise ValueError(f"素材转录时间范围不可信: {material_id}")
+        sentences.extend(build_speech_sentences(material_id, spans))
+    if not sentences:
+        raise ValueError("当前项目没有可靠的逐句转录，无法创建逻辑口播剪辑")
+    passages = build_speech_passages(sentences, max_passage_duration_ms)
+    try:
+        gateway, model_denial = _create_model_gateway()
+    except Exception as error:
+        gateway, model_denial = None, f"{type(error).__name__}: {_safe_error_message(error)}"
+    if gateway is not None:
+        try:
+            plan = _model_logical_plan(
+                passages, requirement.strip(), target_duration_ms, gateway
+            )
+            planning_method = "model_narrative"
+            fallback_reason = None
+        except Exception as error:
+            plan = build_deterministic_narrative_plan(
+                passages, requirement.strip(), target_duration_ms
+            )
+            planning_method = "deterministic_fallback"
+            fallback_reason = f"{type(error).__name__}: {_safe_error_message(error)}"
+    else:
+        plan = build_deterministic_narrative_plan(
+            passages, requirement.strip(), target_duration_ms
+        )
+        planning_method = "deterministic_fallback"
+        fallback_reason = model_denial or "模型网关未配置"
+    passage_by_id = {item.id: item for item in passages}
+    sentence_by_id = {item.id: item for item in sentences}
+    video_clips, subtitle_clips, evidence = [], [], []
+    timeline_start_ms = 0
+    for index, slot in enumerate(plan.slots, start=1):
+        passage = passage_by_id[slot.passage_id]
+        material = material_by_id[passage.material_id]
+        source = _require_within(Path(material["path"]), materials_dir, must_exist=True)
+        video_clips.append(
+            Clip(
+                id=f"clip-{index}",
+                source=source,
+                source_start_ms=passage.start_ms,
+                source_duration_ms=passage.duration_ms,
+                timeline_start_ms=timeline_start_ms,
+                duration_ms=passage.duration_ms,
+                include_source_audio=any(
+                    stream["type"] == "audio" for stream in material["streams"]
+                ),
+            )
+        )
+        for sentence_index, sentence_id in enumerate(passage.sentence_ids, start=1):
+            sentence = sentence_by_id[sentence_id]
+            subtitle_clips.append(
+                Clip(
+                    id=f"subtitle-{index}-{sentence_index}",
+                    text=sentence.text,
+                    timeline_start_ms=(
+                        timeline_start_ms + sentence.start_ms - passage.start_ms
+                    ),
+                    duration_ms=sentence.duration_ms,
+                )
+            )
+        evidence.append(
+            {
+                "passage_id": passage.id,
+                "material_id": passage.material_id,
+                "start_ms": passage.start_ms,
+                "end_ms": passage.end_ms,
+                "sentence_ids": list(passage.sentence_ids),
+                "role": slot.role.value,
+                "reason": slot.reason,
+            }
+        )
+        timeline_start_ms += passage.duration_ms
+    if not video_clips:
+        raise ValueError("逻辑规划没有选出可用的完整句候选")
+    first_material = material_by_id[passage_by_id[plan.slots[0].passage_id].material_id]
+    first_stream = next(item for item in first_material["streams"] if item["type"] == "video")
+    timeline = Timeline(
+        id=f"timeline_{uuid4().hex}",
+        canvas=Canvas(
+            width=first_stream.get("width") or 1920,
+            height=first_stream.get("height") or 1080,
+            fps=30,
+        ),
+        tracks=[
+            Track(id="video-main", type=TrackType.VIDEO, clips=video_clips),
+            Track(id="subtitle-main", type=TrackType.SUBTITLE, clips=subtitle_clips),
+        ],
+    )
+    edit = {
+        "id": f"edit_{uuid4().hex}",
+        "project_id": project_id,
+        "requirement": requirement.strip(),
+        "planning_method": planning_method,
+        "fallback_reason": fallback_reason,
+        "logical_plan": plan.model_dump(mode="json"),
+        "selection_evidence": evidence,
         "timeline": timeline.model_dump(mode="json"),
         "created_at": _now(),
         "updated_at": _now(),

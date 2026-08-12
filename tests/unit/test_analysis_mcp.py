@@ -544,9 +544,15 @@ def test_analyze_integrates_transcription_and_isolates_visual_segment_failure(
     report = _wait(server.project_analyze_materials(project["id"])["id"])["result"]
     analysis = server._list_records("material_analyses")[0]
     segments = sorted(server._list_records("material_segments"), key=lambda item: item["index"])
+    transcript_record = server._list_records("material_transcripts")[0]
     capability = {item["capability"]: item["status"] for item in analysis["capabilities"]}
 
     assert transcriber.calls == 1
+    assert transcript_record["spans"] == [
+        {"start_ms": 100, "end_ms": 500, "text": "第一句", "confidence": None},
+        {"start_ms": 900, "end_ms": 1100, "text": "跨界", "confidence": None},
+        {"start_ms": 1500, "end_ms": 1900, "text": "第二句", "confidence": None},
+    ]
     assert visual_analyzer.calls == 2
     assert segments[0]["transcript"] == "第一句 跨界"
     assert segments[1]["transcript"] == "跨界 第二句"
