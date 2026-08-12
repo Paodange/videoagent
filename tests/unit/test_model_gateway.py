@@ -6,7 +6,11 @@ from threading import Thread
 
 import pytest
 
-from video_agent.models import ModelGatewayConfig, ModelGatewayError, OpenAICompatibleModelGateway
+from video_agent.models import (
+    ModelGatewayConfig,
+    ModelGatewayError,
+    OpenAICompatibleModelGateway,
+)
 
 
 class _ModelHandler(BaseHTTPRequestHandler):
@@ -94,8 +98,10 @@ def test_gateway_sends_openai_compatible_request_and_returns_strict_ranking(mode
         ("not json", "结构化 JSON"),
         ('{"rankings":[{"id":"unknown","score":1,"reason":"x"}]}', "未知候选 ID"),
         (
-            '{"rankings":[{"id":"candidate-0001","score":1,"reason":"x"},'
-            '{"id":"candidate-0001","score":2,"reason":"y"}]}',
+            (
+                '{"rankings":[{"id":"candidate-0001","score":1,"reason":"x"},'
+                '{"id":"candidate-0001","score":2,"reason":"y"}]}'
+            ),
             "重复返回候选 ID",
         ),
         ('{"rankings":[]}', "遗漏候选 ID"),
@@ -159,3 +165,92 @@ def test_model_gateway_config_reads_environment(monkeypatch) -> None:
     config = ModelGatewayConfig.from_env()
 
     assert config == ModelGatewayConfig("http://localhost:1234/v1", "model", "key")
+
+
+def test_gateway_plans_narrative_with_existing_passage_ids(model_server) -> None:
+    """验证叙事规划只能为既有候选分配合法槽位。
+
+    参数:
+        model_server: 本地假模型服务基础 URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "slots": [
+                {"role": "hook", "passage_id": "passage-1", "reason": "提出问题"},
+                {"role": "conclusion", "passage_id": "passage-2", "reason": "总结观点"},
+            ],
+            "missing_roles": ["point"],
+            "reshoot_suggestions": ["补拍明确的核心观点"],
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+    candidates = [
+        {"id": "passage-1", "text": "为什么混剪会乱？", "duration_ms": 1000},
+        {"id": "passage-2", "text": "所以要先规划逻辑。", "duration_ms": 1200},
+    ]
+
+    result = gateway.plan_narrative("解释混剪逻辑", 3000, candidates)
+
+    assert [item["passage_id"] for item in result["slots"]] == ["passage-1", "passage-2"]
+    user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
+    assert user_content == {
+        "requirement": "解释混剪逻辑",
+        "target_duration_ms": 3000,
+        "candidates": candidates,
+    }
+
+
+@pytest.mark.parametrize(
+    "content, message",
+    [
+        (
+            (
+                '{"slots":[{"role":"hook","passage_id":"unknown","reason":"x"}],'
+                '"missing_roles":[],"reshoot_suggestions":[]}'
+            ),
+            "未知候选 ID",
+        ),
+        (
+            (
+                '{"slots":[{"role":"hook","passage_id":"passage-1","reason":"x"},'
+                '{"role":"point","passage_id":"passage-1","reason":"y"}],'
+                '"missing_roles":[],"reshoot_suggestions":[]}'
+            ),
+            "重复选择候选 ID",
+        ),
+        (
+            (
+                '{"slots":[{"role":"invented","passage_id":"passage-1","reason":"x"}],'
+                '"missing_roles":[],"reshoot_suggestions":[]}'
+            ),
+            "非法叙事槽位",
+        ),
+        (
+            (
+                '{"slots":[{"role":"hook","passage_id":"passage-1","reason":"x",'
+                '"text":"模型改写的台词"}],"missing_roles":[],'
+                '"reshoot_suggestions":[]}'
+            ),
+            "仅包含 role、passage_id 和 reason",
+        ),
+    ],
+)
+def test_gateway_rejects_invalid_narrative_plan(
+    model_server, content: str, message: str
+) -> None:
+    """验证叙事网关拒绝未知、重复、非法槽位和模型新增台词。
+
+    参数:
+        model_server: 本地假模型服务基础 URL。
+        content: 假模型返回的结构化消息。
+        message: 期望出现的错误文本。
+    """
+    _ModelHandler.response_content = content
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    with pytest.raises(ModelGatewayError, match=message):
+        gateway.plan_narrative(
+            "需求",
+            3000,
+            [{"id": "passage-1", "text": "可信原文。", "duration_ms": 1000}],
+        )

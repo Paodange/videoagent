@@ -116,6 +116,91 @@ class OpenAICompatibleModelGateway:
             raise ModelGatewayError("模型响应不是有效的结构化 JSON") from error
         return _validate_rankings(result, candidate_ids)
 
+    def plan_narrative(
+        self,
+        requirement: str,
+        target_duration_ms: int,
+        candidates: list[dict[str, Any]],
+    ) -> dict:
+        """请求模型仅使用可信候选 ID 规划普通话口播叙事结构。
+
+        参数:
+            requirement: 用户的自然语言成片需求。
+            target_duration_ms: 目标成片时长，单位毫秒。
+            candidates: 仅含稳定 ID、原始台词、时长和安全元数据的候选列表。
+
+        返回:
+            严格校验后的叙事槽位、缺失职责和补拍建议。
+
+        异常:
+            ModelGatewayError: HTTP 调用失败或模型结果违反候选选择协议时抛出。
+        """
+        candidate_ids = [candidate["id"] for candidate in candidates]
+        result = self._request_json(
+            (
+                "你是普通话口播叙事规划器。只能选择用户消息中已有的候选 ID，"
+                "不得返回或改写台词。仅返回 JSON 对象，顶层必须恰好包含 slots、"
+                "missing_roles、reshoot_suggestions。slots 每项只能包含 role、passage_id、"
+                "reason；role 只能是 hook、background、point、explanation、example、"
+                "conclusion、call_to_action。同一候选最多选择一次。"
+            ),
+            {
+                "requirement": requirement,
+                "target_duration_ms": target_duration_ms,
+                "candidates": candidates,
+            },
+        )
+        return _validate_narrative_plan(result, candidate_ids)
+
+    def _request_json(self, system_content: str, user_content: dict) -> dict:
+        """执行通用结构化 Chat Completions 请求。
+
+        参数:
+            system_content: 约束模型输出协议的系统消息。
+            user_content: 可安全发送给模型的结构化用户消息。
+
+        返回:
+            模型消息中解析得到的 JSON 对象。
+
+        异常:
+            ModelGatewayError: HTTP 调用失败或响应不是 JSON 对象时抛出。
+        """
+        payload = {
+            "model": self._config.model,
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_content},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        user_content, ensure_ascii=False, separators=(",", ":")
+                    ),
+                },
+            ],
+        }
+        headers = {"Content-Type": "application/json"}
+        if self._config.api_key:
+            headers["Authorization"] = f"Bearer {self._config.api_key}"
+        request = Request(
+            self._endpoint(),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=self._config.timeout_seconds) as response:
+                body = json.loads(response.read().decode("utf-8"))
+            content = body["choices"][0]["message"]["content"]
+            result = json.loads(content)
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            raise ModelGatewayError(f"模型 HTTP 调用失败: {error}") from error
+        except (UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+            raise ModelGatewayError("模型响应不是有效的结构化 JSON") from error
+        if not isinstance(result, dict):
+            raise ModelGatewayError("模型响应必须是结构化 JSON 对象")
+        return result
+
     def _endpoint(self) -> str:
         """生成 Chat Completions 接口地址。
 
@@ -173,3 +258,60 @@ def _validate_rankings(result: Any, candidate_ids: list[str]) -> list[dict]:
     if missing:
         raise ModelGatewayError(f"模型遗漏候选 ID: {', '.join(sorted(missing))}")
     return rankings
+
+
+_NARRATIVE_ROLES = {
+    "hook",
+    "background",
+    "point",
+    "explanation",
+    "example",
+    "conclusion",
+    "call_to_action",
+}
+
+
+def _validate_narrative_plan(result: Any, candidate_ids: list[str]) -> dict:
+    """严格校验模型返回的叙事候选选择结果。
+
+    参数:
+        result: 已解析的模型 JSON 内容。
+        candidate_ids: 服务端提供的完整候选 ID 列表。
+
+    返回:
+        仅包含可信候选引用的叙事规划字典。
+
+    异常:
+        ModelGatewayError: 顶层结构、槽位、候选 ID 或建议不符合协议时抛出。
+    """
+    expected_keys = {"slots", "missing_roles", "reshoot_suggestions"}
+    if not isinstance(result, dict) or set(result) != expected_keys:
+        raise ModelGatewayError("叙事模型结果顶层字段不符合协议")
+    slots = result["slots"]
+    if not isinstance(slots, list):
+        raise ModelGatewayError("叙事模型 slots 必须是数组")
+    seen: set[str] = set()
+    for item in slots:
+        if not isinstance(item, dict) or set(item) != {"role", "passage_id", "reason"}:
+            raise ModelGatewayError("每个叙事槽位必须仅包含 role、passage_id 和 reason")
+        role, passage_id, reason = item["role"], item["passage_id"], item["reason"]
+        if role not in _NARRATIVE_ROLES:
+            raise ModelGatewayError(f"模型返回非法叙事槽位: {role}")
+        if passage_id not in candidate_ids:
+            raise ModelGatewayError(f"模型返回未知候选 ID: {passage_id}")
+        if passage_id in seen:
+            raise ModelGatewayError(f"模型重复选择候选 ID: {passage_id}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ModelGatewayError("叙事槽位 reason 必须是非空字符串")
+        seen.add(passage_id)
+    missing_roles = result["missing_roles"]
+    if not isinstance(missing_roles, list) or any(
+        role not in _NARRATIVE_ROLES for role in missing_roles
+    ):
+        raise ModelGatewayError("模型返回非法叙事槽位")
+    suggestions = result["reshoot_suggestions"]
+    if not isinstance(suggestions, list) or any(
+        not isinstance(item, str) or not item.strip() for item in suggestions
+    ):
+        raise ModelGatewayError("补拍建议必须是非空字符串数组")
+    return result
