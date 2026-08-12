@@ -1,5 +1,15 @@
 """提供与具体视频编辑器无关的剪辑决策能力。"""
 
+from video_agent.editing.narrative import (
+    DeduplicationGroup,
+    DeduplicationResult,
+    LogicalEditPlan,
+    NarrativeRole,
+    NarrativeSlot,
+    build_deterministic_narrative_plan,
+    deduplicate_passages,
+    validate_passage_sequence,
+)
 from video_agent.editing.revision import (
     EditRevisionOperation,
     parse_revision_operations,
@@ -21,11 +31,18 @@ from video_agent.editing.speech import (
 )
 
 __all__ = [
+    "DeduplicationGroup",
+    "DeduplicationResult",
     "EditRevisionOperation",
+    "LogicalEditPlan",
+    "NarrativeRole",
+    "NarrativeSlot",
     "SpeechPassage",
     "SpeechSentence",
+    "build_deterministic_narrative_plan",
     "build_speech_passages",
     "build_speech_sentences",
+    "deduplicate_passages",
     "fit_passages_to_duration",
     "normalize_speech_text",
     "parse_revision_operations",
@@ -34,4 +51,5 @@ __all__ = [
     "select_materials",
     "select_materials_semantically",
     "select_materials_with_fallback",
+    "validate_passage_sequence",
 ]
