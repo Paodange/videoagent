@@ -1,11 +1,14 @@
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 import pytest
 
-from video_agent.adapters.jianying import ImportPackageError, prepare_import_package
-from video_agent.adapters.jianying import import_package
+from video_agent.adapters.jianying import (
+    ImportPackageError,
+    import_package,
+    prepare_import_package,
+)
 from video_agent.media import probe_media
 from video_agent.timeline import Canvas, Clip, Timeline, Track, TrackType
 
@@ -124,12 +127,74 @@ def test_prepare_import_package_extracts_video_source_audio(tmp_path: Path) -> N
 
     prepare_import_package(timeline, output)
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-    audio = output / manifest["audio"]["file"]
+    assert "audio" not in manifest
+    assert manifest["version"] == "2.0"
+    assert manifest["source_audio_clips"] == [
+        {
+            "id": "video-source-audio",
+            "video_clip_id": "video",
+            "file": "audio/001-video-source.wav",
+            "timeline_start_ms": 0,
+            "duration_ms": 1000,
+        }
+    ]
+    audio = output / manifest["source_audio_clips"][0]["file"]
     info = probe_media(audio)
 
     assert audio.is_file()
     assert {stream.type for stream in info.streams} == {"audio"}
     assert 900 <= (info.duration_ms or 0) <= 1100
+
+
+def test_prepare_import_package_keeps_source_audio_per_video_clip(tmp_path: Path) -> None:
+    """验证多个视频片段各自生成一一对应的独立原声文件。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+    video, output = tmp_path / "source.mp4", tmp_path / "package"
+    _create_video_with_audio(video)
+    timeline = Timeline(
+        id="source-audio-clips-test",
+        canvas=Canvas(width=320, height=240, fps=25),
+        tracks=[
+            Track(
+                id="video",
+                type=TrackType.VIDEO,
+                clips=[
+                    Clip(
+                        id="first",
+                        source=video,
+                        source_start_ms=0,
+                        timeline_start_ms=0,
+                        duration_ms=500,
+                        include_source_audio=True,
+                    ),
+                    Clip(
+                        id="second",
+                        source=video,
+                        source_start_ms=500,
+                        timeline_start_ms=500,
+                        duration_ms=500,
+                        include_source_audio=True,
+                    ),
+                ],
+            )
+        ],
+    )
+
+    prepare_import_package(timeline, output)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+
+    assert [item["video_clip_id"] for item in manifest["source_audio_clips"]] == [
+        "first",
+        "second",
+    ]
+    assert [item["timeline_start_ms"] for item in manifest["source_audio_clips"]] == [
+        0,
+        500,
+    ]
+    assert all((output / item["file"]).is_file() for item in manifest["source_audio_clips"])
 
 
 def _video_timeline(video: Path, starts: list[int], durations: list[int], tracks: int = 1) -> Timeline:

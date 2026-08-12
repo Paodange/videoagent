@@ -109,13 +109,15 @@ def _prepare_import_package(timeline: Timeline, video_clips: list[Clip], output:
     """
     video_dir = output / "video"
     video_dir.mkdir()
+    audio_dir = output / "audio"
 
     manifest: dict[str, object] = {
-        "version": "1.0",
+        "version": "2.0",
         "timeline_id": timeline.id,
         "canvas": timeline.canvas.model_dump(),
         "duration_ms": timeline.duration_ms,
         "video_clips": [],
+        "source_audio_clips": [],
     }
     for index, clip in enumerate(video_clips, 1):
         if clip.source is None or not clip.source.is_file():
@@ -168,36 +170,45 @@ def _prepare_import_package(timeline: Timeline, video_clips: list[Clip], output:
     manifest["base_video"] = {"file": base_video.name, "timeline_start_ms": 0}
 
     audio_clips = [clip for track in timeline.tracks if track.type == TrackType.AUDIO for clip in track.clips]
-    include_source_audio = any(clip.include_source_audio for clip in video_clips)
-    if include_source_audio or audio_clips:
+    source_audio_clips = [clip for clip in video_clips if clip.include_source_audio]
+    if source_audio_clips:
+        audio_dir.mkdir()
+        for index, clip in enumerate(source_audio_clips, 1):
+            target = audio_dir / f"{index:03}-{clip.id}-source.wav"
+            # 独立提取每个视频片段原声，保证剪映中仍可按片段同步调整。
+            _run_ffmpeg(
+                [
+                    "-ss",
+                    _seconds(clip.source_start_ms),
+                    "-i",
+                    str(clip.source),
+                    "-t",
+                    _seconds(clip.duration_ms),
+                    "-vn",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-filter:a",
+                    f"volume={clip.volume}",
+                    "-y",
+                    str(target),
+                ]
+            )
+            manifest["source_audio_clips"].append(
+                {
+                    "id": f"{clip.id}-source-audio",
+                    "video_clip_id": clip.id,
+                    "file": target.relative_to(output).as_posix(),
+                    "timeline_start_ms": clip.timeline_start_ms,
+                    "duration_ms": clip.duration_ms,
+                }
+            )
+
+    if audio_clips:
         target = output / "background-audio.wav"
         command, filters = [], []
-        source_labels = []
-        if include_source_audio:
-            for clip_index, clip in enumerate(video_clips):
-                label = f"source_a{clip_index}"
-                source_labels.append(f"[{label}]")
-                if not clip.include_source_audio:
-                    filters.append(
-                        "anullsrc=sample_rate=48000:channel_layout=stereo,"
-                        f"atrim=duration={_seconds(clip.duration_ms)}[{label}]"
-                    )
-                    continue
-                input_index = len(command) // 2
-                command += ["-i", str(clip.source)]
-                filters.append(
-                    f"[{input_index}:a]atrim=start={_seconds(clip.source_start_ms)}:"
-                    f"end={_seconds(clip.source_start_ms + clip.duration_ms)},"
-                    "asetpts=PTS-STARTPTS,aresample=48000,"
-                    f"aformat=sample_fmts=fltp:channel_layouts=stereo,volume={clip.volume}[{label}]"
-                )
         audio_outputs = []
-        if include_source_audio:
-            filters.append(
-                "".join(source_labels)
-                + f"concat=n={len(video_clips)}:v=0:a=1[source_audio]"
-            )
-            audio_outputs.append("[source_audio]")
         for clip in audio_clips:
             if clip.source is None or not clip.source.is_file():
                 raise ImportPackageError(f"音频素材不存在: {clip.source}")
