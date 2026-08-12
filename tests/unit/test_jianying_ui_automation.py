@@ -1,6 +1,6 @@
-from pathlib import Path
 import ctypes
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -283,3 +283,36 @@ def test_assemble_timeline_uses_coordinates_only_when_material_controls_missing(
     assert clicks[-2:] == [(335, 530), (539, 530)]
     assert result["verification"] == "coordinate_fallback"
     assert result["evidence"]["coordinate_fallback"] is True
+
+
+def test_assemble_timeline_rejects_multi_clip_coordinate_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证多个可编辑片段缺少素材控件时拒绝使用不可靠坐标兜底。
+
+    参数:
+        monkeypatch: pytest 提供的依赖替换工具。
+
+    异常:
+        JianyingAutomationError: 剪映未暴露足够素材控件时抛出。
+    """
+    editor = FakeEditor(FakeRectangle(1920, 1080))
+    editor.descendants = lambda: []
+    editor.element_info.class_name = "MainWindow_Test"
+    desktop = SimpleNamespace(windows=lambda: [editor])
+    mouse = SimpleNamespace(click=lambda **_: None, move=lambda **_: None)
+    keyboard = SimpleNamespace(send_keys=lambda _: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "pywinauto",
+        SimpleNamespace(Desktop=lambda **_: desktop, keyboard=keyboard, mouse=mouse),
+    )
+    monkeypatch.setattr(ui_automation, "_activate_editor", lambda: editor)
+    monkeypatch.setattr(ui_automation, "_is_jianying_process", lambda _: True)
+    monkeypatch.setattr(ui_automation, "_click_top_tab", lambda *_: None)
+    monkeypatch.setattr(ui_automation.time, "sleep", lambda _: None)
+
+    with pytest.raises(ui_automation.JianyingAutomationError, match="足够素材控件"):
+        ui_automation.assemble_jianying_timeline(
+            video_clip_count=2, audio_clip_count=2
+        )

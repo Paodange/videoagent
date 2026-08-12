@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-import time
 
 
 class JianyingAutomationError(RuntimeError):
@@ -160,8 +160,8 @@ def _activate_editor(attempts: int = 3, interval: float = 0.5):
     异常:
         JianyingAutomationError: 当前没有打开剪映编辑器或有限重试后仍无法激活时抛出。
     """
-    from pywinauto import mouse
     import win32gui
+    from pywinauto import mouse
 
     if not _input_desktop_available():
         raise JianyingAutomationError("当前 Windows 输入桌面不可用，无法激活剪映编辑器")
@@ -540,11 +540,17 @@ def import_jianying_subtitle(
         raise _operation_error("导入剪映字幕", exc, screenshot_dir) from exc
 
 
-def assemble_jianying_timeline(screenshot_dir: Path | None = None) -> dict[str, object]:
-    """清空当前剪映草稿时间线，并加入最近导入的底片和背景音频。
+def assemble_jianying_timeline(
+    screenshot_dir: Path | None = None,
+    video_clip_count: int = 1,
+    audio_clip_count: int = 1,
+) -> dict[str, object]:
+    """清空当前剪映草稿时间线，并依次加入最近导入的视频和音频片段。
 
     参数:
         screenshot_dir: 关键操作失败截图目录；未提供时使用默认目录。
+        video_clip_count: 需要按素材库顺序加入时间线的视频片段数量。
+        audio_clip_count: 需要按素材库顺序加入时间线的音频片段数量。
 
     异常:
         JianyingAutomationError: 剪映编辑器不可用、素材不足或操作失败时抛出。
@@ -552,6 +558,8 @@ def assemble_jianying_timeline(screenshot_dir: Path | None = None) -> dict[str, 
     返回:
         包含时间线控件数量变化和素材添加方式的结构化证据。
     """
+    if video_clip_count <= 0 or audio_clip_count < 0:
+        raise JianyingAutomationError("视频片段数量必须大于零且音频片段数量不能小于零")
     try:
         from pywinauto import Desktop, keyboard, mouse
 
@@ -569,7 +577,13 @@ def assemble_jianying_timeline(screenshot_dir: Path | None = None) -> dict[str, 
 
         _click_top_tab(editor, 0)
         fallback_points = (((266, 493), (335, 530)), ((470, 493), (539, 530)))
-        for index, prefix in enumerate(("MediaInfoView_", "LocalImportAudioInfoView_")):
+        groups = (
+            ("MediaInfoView_", video_clip_count),
+            ("LocalImportAudioInfoView_", audio_clip_count),
+        )
+        for index, (prefix, count) in enumerate(groups):
+            if count == 0:
+                continue
             editor = next(
                 window
                 for window in desktop.windows()
@@ -577,10 +591,16 @@ def assemble_jianying_timeline(screenshot_dir: Path | None = None) -> dict[str, 
                 and window.element_info.class_name.startswith("MainWindow_")
             )
             materials = [control for control in editor.descendants() if control.element_info.class_name.startswith(prefix)]
-            if not materials:
+            if len(materials) < count:
                 # 剪映 10.7 偶尔不暴露 QML 素材节点，仅在 1920x1080 已验证窗口中使用卡片坐标兜底。
+                if count != 1:
+                    raise JianyingAutomationError(
+                        f"剪映未暴露足够素材控件，无法可靠组装 {count} 个片段: {prefix}"
+                    )
                 if rectangle.width() != 1920 or rectangle.height() != 1080:
-                    raise JianyingAutomationError(f"剪映未暴露素材控件，且窗口不是 1920x1080: {prefix}")
+                    raise JianyingAutomationError(
+                        f"剪映未暴露素材控件，且窗口不是 1920x1080: {prefix}"
+                    )
                 hover, add = fallback_points[index]
                 fallback_used = True
                 mouse.move(coords=(rectangle.left + hover[0], rectangle.top + hover[1]))
@@ -588,21 +608,23 @@ def assemble_jianying_timeline(screenshot_dir: Path | None = None) -> dict[str, 
                 mouse.click(coords=(rectangle.left + add[0], rectangle.top + add[1]))
                 time.sleep(1)
                 continue
-            material = materials[-1]
-            point = material.rectangle().mid_point()
-            mouse.move(coords=(point.x, point.y))
-            time.sleep(0.5)
-            buttons = [
-                control
-                for control in editor.descendants()
-                if control.element_info.class_name == "QQuickRectangle"
-                and material.rectangle().left <= control.rectangle().left
-                and control.rectangle().right <= material.rectangle().right
-                and material.rectangle().top <= control.rectangle().top
-                and control.rectangle().bottom <= material.rectangle().bottom
-            ]
-            buttons[0].click_input()
-            time.sleep(1)
+            for material in materials[-count:]:
+                point = material.rectangle().mid_point()
+                mouse.move(coords=(point.x, point.y))
+                time.sleep(0.5)
+                buttons = [
+                    control
+                    for control in editor.descendants()
+                    if control.element_info.class_name == "QQuickRectangle"
+                    and material.rectangle().left <= control.rectangle().left
+                    and control.rectangle().right <= material.rectangle().right
+                    and material.rectangle().top <= control.rectangle().top
+                    and control.rectangle().bottom <= material.rectangle().bottom
+                ]
+                if not buttons:
+                    raise JianyingAutomationError(f"剪映素材卡片缺少添加按钮: {prefix}")
+                buttons[0].click_input()
+                time.sleep(1)
         after = _observe_control_count_change(timeline_prefixes, before)
         return _evidence(
             "assemble_timeline",
@@ -610,6 +632,8 @@ def assemble_jianying_timeline(screenshot_dir: Path | None = None) -> dict[str, 
             timeline_controls_before=before,
             timeline_controls_after=after,
             coordinate_fallback=fallback_used,
+            video_clip_count=video_clip_count,
+            audio_clip_count=audio_clip_count,
         )
     except Exception as exc:
         raise _operation_error("组装剪映时间线", exc, screenshot_dir) from exc
