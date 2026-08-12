@@ -8,6 +8,12 @@ from urllib.request import Request
 
 import pytest
 
+from video_agent.demos.aliyun_fun_asr import (
+    FunAsrDemoClient,
+    FunAsrDemoConfig,
+    FunAsrDemoError,
+    find_transcription_url,
+)
 from video_agent.demos.aliyun_liveportrait import (
     LivePortraitDemoClient,
     LivePortraitDemoConfig,
@@ -159,6 +165,70 @@ def test_xfyun_demo_rejects_empty_pcm(tmp_path: Path) -> None:
 
     with pytest.raises(XfyunDialectDemoError, match="为空"):
         client.transcribe_pcm(pcm)
+
+
+def test_fun_asr_submit_query_and_download() -> None:
+    """验证 Fun-ASR 提交、查询和下载结果使用正确的接口参数。"""
+    requests: list[Request] = []
+
+    def opener(request: Request, timeout: float):
+        """模拟 Fun-ASR HTTP 调用。
+
+        参数:
+            request: 待发送请求。
+            timeout: 请求超时时间。
+
+        返回:
+            与请求阶段对应的假 JSON 响应。
+        """
+        requests.append(request)
+        assert timeout == 12
+        if request.full_url.endswith("/transcription"):
+            return _FakeResponse({"output": {"task_id": "asr-task", "task_status": "PENDING"}})
+        if request.full_url.endswith("/tasks/asr-task"):
+            return _FakeResponse(
+                {
+                    "output": {
+                        "task_status": "SUCCEEDED",
+                        "results": [
+                            {
+                                "subtask_status": "SUCCEEDED",
+                                "transcription_url": "https://example.com/result.json",
+                            }
+                        ],
+                    }
+                }
+            )
+        return _FakeResponse({"transcripts": [{"text": "这是一段普通话口播"}]})
+
+    client = FunAsrDemoClient(FunAsrDemoConfig("dash-key", timeout_seconds=12), opener)
+
+    submit = client.submit("https://example.com/mandarin.mp3")
+    query = client.query_task(submit["output"]["task_id"])
+    result_url = find_transcription_url(query)
+    transcription = client.download_transcription(result_url or "")
+
+    submit_payload = json.loads(requests[0].data)
+    assert submit_payload["model"] == "fun-asr"
+    assert submit_payload["parameters"]["language_hints"] == ["zh"]
+    assert "diarization_enabled" not in submit_payload["parameters"]
+    assert requests[0].get_header("X-dashscope-async") == "enable"
+    assert transcription["transcripts"][0]["text"] == "这是一段普通话口播"
+
+
+def test_fun_asr_rejects_local_paths_and_unsupported_models() -> None:
+    """验证 Fun-ASR 拒绝本地路径和首版范围外的模型版本。"""
+    client = FunAsrDemoClient(FunAsrDemoConfig("dash-key"))
+
+    with pytest.raises(FunAsrDemoError, match="公网"):
+        client.submit("C:/speech.mp3")
+    with pytest.raises(FunAsrDemoError, match="model 只能是"):
+        client.submit("https://example.com/speech.mp3", model="fun-asr-mtl")
+
+
+def test_find_transcription_url_returns_none_for_running_task() -> None:
+    """验证任务未完成时不会返回转写结果 URL。"""
+    assert find_transcription_url({"output": {"task_status": "RUNNING"}}) is None
 
 
 def test_liveportrait_detect_and_submit_requests() -> None:

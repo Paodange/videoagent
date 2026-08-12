@@ -6,6 +6,11 @@ from pathlib import Path
 
 import typer
 
+from video_agent.demos.aliyun_fun_asr import (
+    FunAsrDemoClient,
+    FunAsrDemoConfig,
+    find_transcription_url,
+)
 from video_agent.demos.aliyun_liveportrait import (
     LivePortraitDemoClient,
     LivePortraitDemoConfig,
@@ -63,6 +68,58 @@ def hakka_asr(
     target = _write_json(output, result)
     typer.echo(f"客家话识别 DEMO 完成：{target}")
     typer.echo(result["text"])
+
+
+@app.command("fun-asr-submit")
+def fun_asr_submit(
+    file_url: str = typer.Argument(..., help="公网可访问的普通话单人口播音视频 URL。"),
+    model: str = typer.Option("fun-asr", help="Fun-ASR 模型 ID。"),
+    output: Path = typer.Option(Path("fun-asr-submit.json"), help="任务提交 JSON 输出路径。"),
+) -> None:
+    """提交阿里云 Fun-ASR 普通话单人口播转写任务。
+
+    参数:
+        file_url: 公网可访问的普通话单人口播音视频 URL。
+        model: Fun-ASR 模型 ID。
+        output: 任务提交 JSON 输出路径。
+    """
+    client = FunAsrDemoClient(FunAsrDemoConfig.from_env())
+    result = client.submit(file_url, model)
+    target = _write_json(output, result)
+    typer.echo(f"Fun-ASR 任务已提交：{target}")
+    task_id = result.get("output", {}).get("task_id")
+    if task_id:
+        typer.echo(f"task_id={task_id}")
+
+
+@app.command("fun-asr-query")
+def fun_asr_query(
+    task_id: str = typer.Argument(..., help="阿里云 Fun-ASR 异步任务 ID。"),
+    output: Path = typer.Option(Path("fun-asr-query.json"), help="任务查询 JSON 输出路径。"),
+    transcription_output: Path = typer.Option(
+        Path("fun-asr-transcription.json"),
+        help="完整转写 JSON 输出路径。",
+    ),
+) -> None:
+    """查询阿里云 Fun-ASR 任务并在成功后下载完整转写。
+
+    参数:
+        task_id: 提交任务时返回的异步任务 ID。
+        output: 任务查询 JSON 输出路径。
+        transcription_output: 任务成功后的完整转写 JSON 输出路径。
+    """
+    client = FunAsrDemoClient(FunAsrDemoConfig.from_env())
+    result = client.query_task(task_id)
+    target = _write_json(output, result)
+    typer.echo(f"Fun-ASR 任务查询完成：{target}")
+    transcription_url = find_transcription_url(result)
+    if transcription_url:
+        transcription = client.download_transcription(transcription_url)
+        transcription_target = _write_json(transcription_output, transcription)
+        typer.echo(f"Fun-ASR 完整转写已保存：{transcription_target}")
+    else:
+        status = result.get("output", {}).get("task_status", "UNKNOWN")
+        typer.echo(f"当前任务状态：{status}，尚无可下载的转写结果")
 
 
 @app.command("avatar-detect")

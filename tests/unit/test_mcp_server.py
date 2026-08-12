@@ -51,7 +51,10 @@ def _fake_probe(path: Path) -> MediaInfo:
         size_bytes=path.stat().st_size,
         duration_ms=3000,
         format_name="mp4",
-        streams=[MediaStream(index=0, type="video", width=1920, height=1080)],
+        streams=[
+            MediaStream(index=0, type="video", width=1920, height=1080),
+            MediaStream(index=1, type="audio"),
+        ],
     )
 
 
@@ -259,6 +262,7 @@ def test_project_scan_edit_and_task_status(tmp_path: Path, monkeypatch) -> None:
     assert edit["timeline"]["tracks"][0]["clips"][0]["source"] == str(
         materials / "a.mp4"
     )
+    assert edit["timeline"]["tracks"][0]["clips"][0]["include_source_audio"] is True
     assert edit["selection_evidence"][0]["score"] == 0
     assert edit["selection_method"] == "keyword_fallback"
     assert edit["fallback_reason"] == "模型网关未配置"

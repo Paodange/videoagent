@@ -168,21 +168,51 @@ def _prepare_import_package(timeline: Timeline, video_clips: list[Clip], output:
     manifest["base_video"] = {"file": base_video.name, "timeline_start_ms": 0}
 
     audio_clips = [clip for track in timeline.tracks if track.type == TrackType.AUDIO for clip in track.clips]
-    if audio_clips:
+    include_source_audio = any(clip.include_source_audio for clip in video_clips)
+    if include_source_audio or audio_clips:
         target = output / "background-audio.wav"
         command, filters = [], []
-        for index, clip in enumerate(audio_clips):
+        source_labels = []
+        if include_source_audio:
+            for clip_index, clip in enumerate(video_clips):
+                label = f"source_a{clip_index}"
+                source_labels.append(f"[{label}]")
+                if not clip.include_source_audio:
+                    filters.append(
+                        "anullsrc=sample_rate=48000:channel_layout=stereo,"
+                        f"atrim=duration={_seconds(clip.duration_ms)}[{label}]"
+                    )
+                    continue
+                input_index = len(command) // 2
+                command += ["-i", str(clip.source)]
+                filters.append(
+                    f"[{input_index}:a]atrim=start={_seconds(clip.source_start_ms)}:"
+                    f"end={_seconds(clip.source_start_ms + clip.duration_ms)},"
+                    "asetpts=PTS-STARTPTS,aresample=48000,"
+                    f"aformat=sample_fmts=fltp:channel_layouts=stereo,volume={clip.volume}[{label}]"
+                )
+        audio_outputs = []
+        if include_source_audio:
+            filters.append(
+                "".join(source_labels)
+                + f"concat=n={len(video_clips)}:v=0:a=1[source_audio]"
+            )
+            audio_outputs.append("[source_audio]")
+        for clip in audio_clips:
             if clip.source is None or not clip.source.is_file():
                 raise ImportPackageError(f"音频素材不存在: {clip.source}")
+            index = len(command) // 2
             command += ["-i", str(clip.source)]
             filters.append(
                 f"[{index}:a]atrim=start={_seconds(clip.source_start_ms)}:"
                 f"end={_seconds(clip.source_start_ms + clip.duration_ms)},"
                 f"asetpts=PTS-STARTPTS,volume={clip.volume},adelay={clip.timeline_start_ms}:all=1[a{index}]"
             )
+            audio_outputs.append(f"[a{index}]")
         filters.append(
-            "".join(f"[a{index}]" for index in range(len(audio_clips)))
-            + f"amix=inputs={len(audio_clips)}:duration=longest,atrim=duration={_seconds(timeline.duration_ms)}[audio]"
+            "".join(audio_outputs)
+            + f"amix=inputs={len(audio_outputs)}:duration=longest,"
+            f"atrim=duration={_seconds(timeline.duration_ms)}[audio]"
         )
         _run_ffmpeg([*command, "-filter_complex", ";".join(filters), "-map", "[audio]", "-y", str(target)])
         manifest["audio"] = {"file": target.name, "timeline_start_ms": 0}

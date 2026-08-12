@@ -2162,6 +2162,9 @@ def edit_create(
                 source_start_ms=source_start_ms,
                 timeline_start_ms=start,
                 duration_ms=duration,
+                include_source_audio=any(
+                    stream["type"] == "audio" for stream in material["streams"]
+                ),
             )
         )
         start += duration
@@ -2298,6 +2301,9 @@ def edit_revise(edit_id: str, reason: str, operations: list[dict]) -> dict:
             source_duration_ms=duration_ms,
             timeline_start_ms=0,
             duration_ms=duration_ms,
+            include_source_audio=any(
+                stream["type"] == "audio" for stream in material["streams"]
+            ),
         )
 
     revised_timeline = revise_video_timeline(

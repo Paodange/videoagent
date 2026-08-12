@@ -97,6 +97,7 @@ def render_preview(timeline: Timeline, output: Path) -> Path:
         raise PreviewRenderError("当前仅支持包含片段的单视频轨时间线")
 
     video_clips = sorted(video_tracks[0].clips, key=lambda clip: clip.timeline_start_ms)
+    include_source_audio = any(clip.include_source_audio for clip in video_clips)
     media_clips = video_clips + audio_clips
     if any(clip.source is None or not clip.source.is_file() for clip in media_clips):
         raise PreviewRenderError("视频或音频片段源文件不存在")
@@ -125,16 +126,44 @@ def render_preview(timeline: Timeline, output: Path) -> Path:
             f"scale={timeline.canvas.width}:{timeline.canvas.height}:force_original_aspect_ratio=decrease,"
             f"pad={timeline.canvas.width}:{timeline.canvas.height}:(ow-iw)/2:(oh-ih)/2[v{index}]"
         )
+        if include_source_audio:
+            if clip.include_source_audio:
+                filters.append(
+                    f"[{index}:a]atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+                    f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    f"volume={clip.volume}[source_a{index}]"
+                )
+            else:
+                filters.append(
+                    "anullsrc=sample_rate=48000:channel_layout=stereo,"
+                    f"atrim=duration={_seconds(clip.duration_ms)}[source_a{index}]"
+                )
     filters.append(
         "".join(f"[v{index}]" for index in range(len(video_clips)))
         + f"concat=n={len(video_clips)}:v=1:a=0[video]"
     )
+    audio_output = None
+    if include_source_audio:
+        filters.append(
+            "".join(f"[source_a{index}]" for index in range(len(video_clips)))
+            + f"concat=n={len(video_clips)}:v=0:a=1[source_audio]"
+        )
+        audio_output = "source_audio"
     if audio_clips:
         audio_indexes = range(len(video_clips), len(media_clips))
         filters.append(
             "".join(f"[a{index}]" for index in audio_indexes)
-            + f"amix=inputs={len(audio_clips)}:duration=longest,atrim=duration={_seconds(timeline.duration_ms)}[audio]"
+            + f"amix=inputs={len(audio_clips)}:duration=longest,"
+            f"atrim=duration={_seconds(timeline.duration_ms)}[background_audio]"
         )
+        if audio_output:
+            filters.append(
+                f"[{audio_output}][background_audio]amix=inputs=2:duration=longest,"
+                f"atrim=duration={_seconds(timeline.duration_ms)}[audio]"
+            )
+            audio_output = "audio"
+        else:
+            audio_output = "background_audio"
 
     output = output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -151,7 +180,7 @@ def render_preview(timeline: Timeline, output: Path) -> Path:
                 ";".join(filters),
                 "-map",
                 f"[{video_output}]",
-                *(["-map", "[audio]"] if audio_clips else ["-an"]),
+                *(["-map", f"[{audio_output}]"] if audio_output else ["-an"]),
                 "-r",
                 str(timeline.canvas.fps),
                 "-t",

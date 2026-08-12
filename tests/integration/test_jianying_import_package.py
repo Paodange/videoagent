@@ -27,6 +27,33 @@ def _create_media(video: Path, audio: Path) -> None:
     )
 
 
+def _create_video_with_audio(path: Path) -> None:
+    """创建包含原声音轨的剪映包测试视频。
+
+    参数:
+        path: 测试视频输出路径。
+    """
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=1",
+            "-shortest",
+            "-y",
+            str(path),
+        ],
+        check=True,
+    )
+
+
 def test_prepare_import_package(tmp_path: Path) -> None:
     """验证统一时间线能够生成完整剪映导入包。
 
@@ -65,6 +92,44 @@ def test_prepare_import_package(tmp_path: Path) -> None:
     assert (output / "background-audio.wav").is_file()
     assert "你好" in (output / "subtitles.srt").read_text(encoding="utf-8")
     assert 900 <= (probe_media(output / "video" / "001-video.mp4").duration_ms or 0) <= 1100
+
+
+def test_prepare_import_package_extracts_video_source_audio(tmp_path: Path) -> None:
+    """验证剪映包为启用原声的视频生成同步音频文件。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+    video, output = tmp_path / "source.mp4", tmp_path / "package"
+    _create_video_with_audio(video)
+    timeline = Timeline(
+        id="source-audio-package-test",
+        canvas=Canvas(width=320, height=240, fps=25),
+        tracks=[
+            Track(
+                id="video",
+                type=TrackType.VIDEO,
+                clips=[
+                    Clip(
+                        id="video",
+                        source=video,
+                        timeline_start_ms=0,
+                        duration_ms=1000,
+                        include_source_audio=True,
+                    )
+                ],
+            )
+        ],
+    )
+
+    prepare_import_package(timeline, output)
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    audio = output / manifest["audio"]["file"]
+    info = probe_media(audio)
+
+    assert audio.is_file()
+    assert {stream.type for stream in info.streams} == {"audio"}
+    assert 900 <= (info.duration_ms or 0) <= 1100
 
 
 def _video_timeline(video: Path, starts: list[int], durations: list[int], tracks: int = 1) -> Timeline:

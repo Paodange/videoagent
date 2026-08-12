@@ -42,6 +42,10 @@ class Clip(BaseModel):
     timeline_start_ms: Milliseconds
     duration_ms: Milliseconds
     volume: float = Field(default=1.0, ge=0, le=4)
+    include_source_audio: bool = Field(
+        default=False,
+        description="是否在输出中保留媒体源文件的原声音频",
+    )
 
     @model_validator(mode="after")
     def validate_content(self) -> Clip:
