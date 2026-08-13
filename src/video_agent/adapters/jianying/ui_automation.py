@@ -484,6 +484,19 @@ def import_jianying_media(
         raise _operation_error("导入剪映媒体文件", exc, screenshot_dir) from exc
 
 
+def _subtitle_import_point(editor) -> tuple[int, int]:
+    """返回剪映 10.7 文本面板中“导入本地字幕”卡片中心坐标。
+
+    参数:
+        editor: 当前剪映编辑器 UI Automation 窗口。
+
+    返回:
+        基于编辑器窗口左上角计算的桌面绝对坐标。
+    """
+    rectangle = editor.rectangle()
+    return rectangle.left + 240, rectangle.top + 413
+
+
 def import_jianying_subtitle(
     path: Path, timeout: float = 30, screenshot_dir: Path | None = None
 ) -> dict[str, object]:
@@ -518,8 +531,7 @@ def import_jianying_subtitle(
             rectangle = cards[0].rectangle()
             point = (rectangle.left + 2 * (rectangle.width() + 24) + rectangle.width() // 2, rectangle.mid_point().y)
         else:
-            rectangle = editor.rectangle()
-            point = (rectangle.left + 545, rectangle.top + 240)
+            point = _subtitle_import_point(editor)
         # “导入本地字幕”卡片在剪映 10.7 中可能不暴露独立 UIA 节点。
         mouse.click(coords=point)
         dialog = Desktop(backend="win32").window(title="请选择媒体资源")
@@ -538,6 +550,18 @@ def import_jianying_subtitle(
         )
     except Exception as exc:
         raise _operation_error("导入剪映字幕", exc, screenshot_dir) from exc
+
+
+def _single_material_fallback_points() -> tuple[
+    tuple[tuple[int, int], tuple[int, int]],
+    tuple[tuple[int, int], tuple[int, int]],
+]:
+    """返回1920×1080剪映10.7单素材卡片的悬停与加号坐标。
+
+    返回:
+        视频与音频素材卡片各自的窗口相对悬停坐标和加号坐标。
+    """
+    return ((266, 285), (337, 325)), ((470, 493), (539, 530))
 
 
 def assemble_jianying_timeline(
@@ -576,7 +600,7 @@ def assemble_jianying_timeline(
         time.sleep(1)
 
         _click_top_tab(editor, 0)
-        fallback_points = (((266, 493), (335, 530)), ((470, 493), (539, 530)))
+        fallback_points = _single_material_fallback_points()
         groups = (
             ("MediaInfoView_", video_clip_count),
             ("LocalImportAudioInfoView_", audio_clip_count),
@@ -652,7 +676,7 @@ def add_jianying_subtitle_to_timeline(screenshot_dir: Path | None = None) -> dic
         包含时间线控件数量变化和坐标兜底标记的结构化证据。
     """
     try:
-        from pywinauto import mouse
+        from pywinauto import Desktop, mouse
 
         editor = _activate_editor()
         rectangle = editor.rectangle()
@@ -661,12 +685,18 @@ def add_jianying_subtitle_to_timeline(screenshot_dir: Path | None = None) -> dic
         # 剪映 10.7 的 QML 字幕卡片不暴露 UIA 节点，使用相对窗口位置切换文本面板。
         mouse.click(coords=(rectangle.left + 195, rectangle.top + 85))
         time.sleep(1)
+        # 本地字幕位于导入卡片下方，先滚动面板使其完整露出。
+        mouse.move(coords=(rectangle.left + 235, rectangle.top + 500))
+        mouse.scroll(coords=(rectangle.left + 235, rectangle.top + 500), wheel_dist=-5)
+        time.sleep(1)
         # 悬停本地字幕卡片后，卡片右下角出现“添加到轨道”按钮。
-        point = (rectangle.left + 235, rectangle.top + 380)
+        point = (rectangle.left + 235, rectangle.top + 520)
         mouse.move(coords=point)
         time.sleep(0.5)
-        mouse.click(coords=(rectangle.left + 273, rectangle.top + 460))
+        mouse.click(coords=(rectangle.left + 274, rectangle.top + 559))
         time.sleep(1)
+        if Desktop(backend="win32").window(title="请选择媒体资源").exists():
+            raise JianyingAutomationError("字幕上轨误打开了文件选择框")
         after = _observe_control_count_change(timeline_prefixes, before)
         return _evidence(
             "add_subtitle",

@@ -79,6 +79,20 @@ class FakeEditor:
         self.focus_count += 1
 
 
+def test_subtitle_import_point_matches_jianying_10_7_card() -> None:
+    """验证字幕坐标兜底命中剪映10.7的本地字幕卡片中心。"""
+    editor = FakeEditor(FakeRectangle(width=1920, height=1080))
+
+    assert ui_automation._subtitle_import_point(editor) == (240, 413)
+
+
+def test_single_video_fallback_points_match_jianying_10_7_card() -> None:
+    """验证单视频坐标兜底命中剪映10.7素材卡片及其加号。"""
+    video, _ = ui_automation._single_material_fallback_points()
+
+    assert video == ((266, 285), (337, 325))
+
+
 def test_activate_editor_retries_until_foreground(monkeypatch: pytest.MonkeyPatch) -> None:
     """验证剪映窗口在有限次数内重试并确认进入前台。
 
@@ -279,8 +293,8 @@ def test_assemble_timeline_uses_coordinates_only_when_material_controls_missing(
 
     result = ui_automation.assemble_jianying_timeline()
 
-    assert moves == [(266, 493), (470, 493)]
-    assert clicks[-2:] == [(335, 530), (539, 530)]
+    assert moves == [(266, 285), (470, 493)]
+    assert clicks[-2:] == [(337, 325), (539, 530)]
     assert result["verification"] == "coordinate_fallback"
     assert result["evidence"]["coordinate_fallback"] is True
 
