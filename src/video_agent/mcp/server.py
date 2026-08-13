@@ -2304,6 +2304,36 @@ def _model_logical_plan(
     )
 
 
+def _trusted_transcript_spans(
+    record: dict, duration_ms: object, material_id: str
+) -> list[TranscriptSpan]:
+    """校验逐句转录边界，并吸收识别器产生的极小媒体尾差。
+
+    参数:
+        record: 已通过项目和素材归属校验的转录记录。
+        duration_ms: 媒体探测得到的总时长，单位毫秒。
+        material_id: 用于错误定位的素材 ID。
+
+    返回:
+        时间范围可信且不超过媒体结尾的转录片段。
+
+    异常:
+        ValueError: 媒体时长无效，或转录边界明显超出媒体范围时抛出。
+    """
+    if not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise ValueError(f"素材转录时间范围不可信: {material_id}")
+    spans = [TranscriptSpan.model_validate(item) for item in record.get("spans", [])]
+    bounded = []
+    for span in spans:
+        # Whisper 的分段边界按音频时间刻度舍入，实测可能比容器时长多出数百毫秒。
+        if span.start_ms >= duration_ms or span.end_ms > duration_ms + 500:
+            raise ValueError(f"素材转录时间范围不可信: {material_id}")
+        bounded.append(
+            span.model_copy(update={"end_ms": min(span.end_ms, duration_ms)})
+        )
+    return bounded
+
+
 @mcp.tool()
 def edit_create_logical(
     project_id: str,
@@ -2351,9 +2381,7 @@ def edit_create_logical(
         ):
             raise ValueError(f"素材转录记录归属已被篡改: {material_id}")
         duration_ms = material.get("duration_ms")
-        spans = [TranscriptSpan.model_validate(item) for item in record.get("spans", [])]
-        if not isinstance(duration_ms, int) or any(span.end_ms > duration_ms for span in spans):
-            raise ValueError(f"素材转录时间范围不可信: {material_id}")
+        spans = _trusted_transcript_spans(record, duration_ms, material_id)
         sentences.extend(build_speech_sentences(material_id, spans))
     if not sentences:
         raise ValueError("当前项目没有可靠的逐句转录，无法创建逻辑口播剪辑")

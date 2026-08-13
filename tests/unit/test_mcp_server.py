@@ -361,6 +361,43 @@ def test_edit_create_logical_builds_complete_sentence_video_and_subtitles(
     ]
 
 
+def test_edit_create_logical_clamps_small_transcript_end_overrun(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证识别器的极小尾部时间差会钳制到媒体结尾，明显越界仍被拒绝。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    transcript = {
+        "id": material["id"],
+        "project_id": project["id"],
+        "material_id": material["id"],
+        "spans": [{"start_ms": 0, "end_ms": 3400, "text": "这是完整的一句话。"}],
+    }
+    server._write("material_transcripts", transcript)
+
+    edit = server.edit_create_logical(project["id"], "制作逻辑口播")
+
+    tracks = {track["type"]: track for track in edit["timeline"]["tracks"]}
+    assert tracks["video"]["clips"][0]["duration_ms"] == 3000
+    assert tracks["subtitle"]["clips"][0]["duration_ms"] == 3000
+
+    transcript["spans"][0]["end_ms"] = 3600
+    server._write("material_transcripts", transcript)
+    with pytest.raises(ValueError, match="转录时间范围不可信"):
+        server.edit_create_logical(project["id"], "制作逻辑口播")
+
+
 def test_edit_create_logical_requires_trusted_transcripts(tmp_path: Path, monkeypatch) -> None:
     """验证没有逐句转录时拒绝伪造逻辑口播剪辑。
 
