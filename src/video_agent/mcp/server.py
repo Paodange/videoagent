@@ -82,6 +82,8 @@ mcp = FastMCP("Video Agent", json_response=True)
 _STATE_LOCK = RLock()
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="video-agent")
 _RECOVERED_DATA_DIRS: set[Path] = set()
+_TRANSCRIPT_END_CLAMP_MS = 500
+_TRANSCRIPT_TAIL_DISCARD_MS = 3000
 
 
 def _trial_config() -> tuple[TrialConfig, bool]:
@@ -2370,7 +2372,7 @@ def _model_logical_plan(
 def _trusted_transcript_spans(
     record: dict, duration_ms: object, material_id: str
 ) -> list[TranscriptSpan]:
-    """校验逐句转录边界，并吸收识别器产生的极小媒体尾差。
+    """校验逐句转录边界，并吸收或丢弃识别器产生的轻微媒体尾差。
 
     参数:
         record: 已通过项目和素材归属校验的转录记录。
@@ -2388,8 +2390,13 @@ def _trusted_transcript_spans(
     spans = [TranscriptSpan.model_validate(item) for item in record.get("spans", [])]
     bounded = []
     for span in spans:
-        # Whisper 的分段边界按音频时间刻度舍入，实测可能比容器时长多出数百毫秒。
-        if span.start_ms >= duration_ms or span.end_ms > duration_ms + 500:
+        # Whisper 偶尔会在容器结尾后生成一条数秒尾句；完全越界且幅度较小时安全丢弃。
+        if span.start_ms >= duration_ms:
+            if span.end_ms <= duration_ms + _TRANSCRIPT_TAIL_DISCARD_MS:
+                continue
+            raise ValueError(f"素材转录时间范围不可信: {material_id}")
+        # 与真实媒体仍有重叠的分段只允许毫秒级尾差，避免掩盖损坏或篡改边界。
+        if span.end_ms > duration_ms + _TRANSCRIPT_END_CLAMP_MS:
             raise ValueError(f"素材转录时间范围不可信: {material_id}")
         bounded.append(
             span.model_copy(update={"end_ms": min(span.end_ms, duration_ms)})

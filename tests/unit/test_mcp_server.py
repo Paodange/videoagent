@@ -498,6 +498,47 @@ def test_edit_create_logical_clamps_small_transcript_end_overrun(
         server.edit_create_logical(project["id"], "制作逻辑口播")
 
 
+def test_edit_create_logical_drops_small_whisper_tail_after_media_end(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证Whisper在媒体结尾后生成的轻微尾句会被丢弃而不阻塞整段素材。
+
+    参数:
+        tmp_path: pytest提供的临时目录。
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    transcript = {
+        "id": material["id"],
+        "project_id": project["id"],
+        "material_id": material["id"],
+        "spans": [
+            {"start_ms": 0, "end_ms": 2800, "text": "这是视频内的可靠完整句。"},
+            {"start_ms": 3040, "end_ms": 5040, "text": "这是识别器生成的越界尾句。"},
+        ],
+    }
+    server._write("material_transcripts", transcript)
+
+    edit = server.edit_create_logical(project["id"], "制作逻辑口播")
+
+    subtitles = next(
+        track for track in edit["timeline"]["tracks"] if track["type"] == "subtitle"
+    )
+    assert [clip["text"] for clip in subtitles["clips"]] == ["这是视频内的可靠完整句。"]
+
+    transcript["spans"][-1]["end_ms"] = 7040
+    server._write("material_transcripts", transcript)
+    with pytest.raises(ValueError, match="转录时间范围不可信"):
+        server.edit_create_logical(project["id"], "制作逻辑口播")
+
+
 def test_edit_create_logical_requires_trusted_transcripts(tmp_path: Path, monkeypatch) -> None:
     """验证没有逐句转录时拒绝伪造逻辑口播剪辑。
 
