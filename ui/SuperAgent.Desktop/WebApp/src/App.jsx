@@ -10,30 +10,56 @@ import {
   ImageSquare,
   ListChecks,
   MagicWand,
-  Pause,
-  Play,
   Plus,
   ShieldCheck,
   Sparkle,
   SpeakerHigh,
   User,
   VideoCamera,
+  WarningCircle,
   X,
 } from "@phosphor-icons/react";
 
-const initialPrompt =
-  "用「招聘口播」和「帮工人提行李」的素材，制作一个20秒的招聘短视频，\n主题是“靠谱团队，值得加入”，风格真诚有活力，结尾有联系方式和口号。";
-
+const initialPrompt = "";
 const stages = ["解析素材", "生成叙事方案", "预览", "导入剪映"];
 
 /**
- * 向WPF宿主发送原生能力请求，并兼容浏览器预览环境。
+ * 向WPF宿主发送原生能力或视频工作流请求。
  * @param {string} type 原生能力的消息类型。
  * @param {Record<string, unknown>} payload 传给桌面宿主的业务上下文。
  * @returns {void}
  */
 function postHostMessage(type, payload = {}) {
   window.chrome?.webview?.postMessage({ type, ...payload });
+}
+
+/**
+ * 把毫秒格式化为用户可读的秒数。
+ * @param {number} milliseconds 待格式化的毫秒数。
+ * @returns {string} 保留一位小数的秒数文本。
+ */
+function formatSeconds(milliseconds) {
+  return `${(milliseconds / 1000).toFixed(1)}秒`;
+}
+
+/**
+ * 取得剪辑中的主视频片段。
+ * @param {Record<string, unknown> | null} edit 后端返回的剪辑记录。
+ * @returns {Array<Record<string, unknown>>} 按时间顺序排列的视频片段。
+ */
+function getVideoClips(edit) {
+  const track = edit?.timeline?.tracks?.find((item) => item.type === "video");
+  return [...(track?.clips ?? [])].sort((a, b) => a.timeline_start_ms - b.timeline_start_ms);
+}
+
+/**
+ * 取得剪辑中的字幕片段。
+ * @param {Record<string, unknown> | null} edit 后端返回的剪辑记录。
+ * @returns {Array<Record<string, unknown>>} 按时间顺序排列的字幕片段。
+ */
+function getSubtitleClips(edit) {
+  const track = edit?.timeline?.tracks?.find((item) => item.type === "subtitle");
+  return [...(track?.clips ?? [])].sort((a, b) => a.timeline_start_ms - b.timeline_start_ms);
 }
 
 /**
@@ -47,38 +73,20 @@ function Sidebar({ active, onNavigate }) {
     { id: "projects", label: "我的项目", icon: Folder },
     { id: "history", label: "历史记录", icon: Clock },
   ];
-
   return (
     <aside className="sidebar">
-      <div className="brand">
-        <img src="/assets/superagent-logo.png" alt="SuperAgent" />
-        <div>
-          <strong>SuperAgent</strong>
-          <span>视频创作</span>
-        </div>
-      </div>
+      <div className="brand"><img src="/assets/superagent-logo.png" alt="SuperAgent" /><div><strong>SuperAgent</strong><span>视频创作</span></div></div>
       <nav aria-label="主导航">
         {items.map(({ id, label, icon: Icon }) => (
-          <button
-            className={active === id ? "nav-item active" : "nav-item"}
-            key={id}
-            onClick={() => onNavigate(id)}
-          >
-            <Icon size={23} weight="regular" />
-            {label}
+          <button className={active === id ? "nav-item active" : "nav-item"} key={id} onClick={() => onNavigate(id)} aria-current={active === id ? "page" : undefined}>
+            <Icon size={23} />{label}
           </button>
         ))}
       </nav>
       <div className="sidebar-bottom">
-        <button className="nav-item" onClick={() => onNavigate("settings")}>
-          <Gear size={22} />设置
-        </button>
-        <button className="profile" onClick={() => onNavigate("profile")}>
-          <span className="profile-avatar"><User size={19} /></span>
-          <span>创作者</span>
-          <span className="profile-more">⌄</span>
-        </button>
-        <div className="build-info">版本 1.0.0&nbsp;&nbsp;|&nbsp;&nbsp;2026-08-14</div>
+        <button className="nav-item" onClick={() => onNavigate("settings")}><Gear size={22} />设置</button>
+        <button className="profile" onClick={() => onNavigate("profile")}><span className="profile-avatar"><User size={19} /></span><span>创作者</span><span className="profile-more">⌄</span></button>
+        <div className="build-info">版本 1.0.0&nbsp;&nbsp;|&nbsp;&nbsp;P0 Demo</div>
       </div>
     </aside>
   );
@@ -94,23 +102,15 @@ function ChoiceGroup({ label, values, value, onChange }) {
     <div className="choice-group">
       <span className="choice-label">{label}</span>
       <div className="choice-list">
-        {values.map((item) => (
-          <button
-            key={item}
-            className={item === value ? "choice selected" : "choice"}
-            onClick={() => onChange(item)}
-          >
-            {item}
-          </button>
-        ))}
+        {values.map((item) => <button key={item} className={item === value ? "choice selected" : "choice"} aria-pressed={item === value} onClick={() => onChange(item)}>{item}</button>)}
       </div>
     </div>
   );
 }
 
 /**
- * 渲染已选择的素材文件夹。
- * @param {{name: string, countText: string}} props 素材分组名称和数量说明。
+ * 渲染已授权的素材文件夹。
+ * @param {{name: string, countText: string}} props 素材分组名称和分析状态说明。
  * @returns {JSX.Element} 素材分组按钮。
  */
 function MaterialPill({ name, countText }) {
@@ -129,245 +129,151 @@ function MaterialPill({ name, countText }) {
  */
 function Safeguards() {
   const items = [
-    { icon: ShieldCheck, title: "完整句优先", copy: "尊重你的表达，尽量按完整句理解与呈现" },
-    { icon: SpeakerHigh, title: "保留原声", copy: "优先使用原声，保留真实质感与情绪" },
-    { icon: ClosedCaptioning, title: "自动字幕", copy: "AI 自动识别生成字幕，准确又省心" },
+    { icon: ShieldCheck, title: "完整句优先", copy: "完整句保护优先于目标时长" },
+    { icon: SpeakerHigh, title: "保留原声", copy: "视频片段继续保留来源音频" },
+    { icon: ClosedCaptioning, title: "自动字幕", copy: "逐句转录与视频时间线同步" },
   ];
-  return (
-    <section className="safeguards" aria-label="创作保障">
-      {items.map(({ icon: Icon, title, copy }) => (
-        <div className="safeguard" key={title}>
-          <span className="safeguard-icon"><Icon size={24} /></span>
-          <div><strong>{title}</strong><span>{copy}</span></div>
-        </div>
-      ))}
-    </section>
-  );
+  return <section className="safeguards" aria-label="创作保障">{items.map(({ icon: Icon, title, copy }) => <div className="safeguard" key={title}><span className="safeguard-icon"><Icon size={24} /></span><div><strong>{title}</strong><span>{copy}</span></div></div>)}</section>;
 }
 
 /**
- * 渲染当前Agent处理阶段。
+ * 渲染当前真实任务处理阶段。
  * @param {{current: number}} props 当前阶段的零基索引。
  * @returns {JSX.Element} Agent处理进度组件。
  */
 function ProgressSteps({ current }) {
-  return (
-    <div className="progress-steps" aria-label="创作进度">
-      {stages.map((stage, index) => (
-        <div className={index <= current ? "step active" : "step"} key={stage}>
-          <span>{index < current ? <Check size={15} weight="bold" /> : index + 1}</span>
-          <strong>{stage}</strong>
-          {index < stages.length - 1 && <i />}
-        </div>
-      ))}
-    </div>
-  );
+  return <div className="progress-steps" aria-label="创作进度">{stages.map((stage, index) => <div className={index <= current ? "step active" : "step"} key={stage}><span>{index < current ? <Check size={15} weight="bold" /> : index + 1}</span><strong>{stage}</strong>{index < stages.length - 1 && <i />}</div>)}</div>;
 }
 
 /**
- * 渲染素材分析摘要。
- * @param {{onEvidence: () => void}} props 打开选段依据的回调。
+ * 渲染真实素材分析摘要或尚未开始的空状态。
+ * @param {{report: Record<string, unknown> | null, edit: Record<string, unknown> | null, workflowMessage: string, onEvidence: () => void}} props 分析报告、剪辑、任务说明和证据回调。
  * @returns {JSX.Element} 素材分析摘要组件。
  */
-function AnalysisSummary({ onEvidence }) {
+function AnalysisSummary({ report, edit, workflowMessage, onEvidence }) {
+  if (!report) {
+    return <div className="analysis-summary empty-summary"><div className="analysis-title muted"><Clock size={16} />等待素材分析</div><p>选择素材文件夹并开始生成后，这里会显示真实扫描、转录和能力状态。</p>{workflowMessage && <div className="live-message" role="status">{workflowMessage}</div>}</div>;
+  }
+  const videos = getVideoClips(edit);
+  const subtitles = getSubtitleClips(edit);
+  const processed = report.analyzed + report.skipped;
   const rows = [
-    [User, "识别到 3 位口播人物，语速自然，表达清晰"],
-    [SpeakerHigh, "口播时长约 18.6 秒，匹配目标时长 20 秒"],
-    [ListChecks, "已提取字幕，中文字符准确率 98%"],
-    [ImageSquare, "识别到 8 个高光行动场景，可用于叙事串联"],
+    [ImageSquare, `已处理 ${processed} 个视频，其中复用缓存 ${report.skipped} 个`],
+    [ListChecks, `逻辑粗剪选中 ${videos.length} 个完整句片段`],
+    [ClosedCaptioning, `已生成 ${subtitles.length} 条同步字幕`],
+    [ShieldCheck, report.limitations?.[0] ?? "素材分析未报告额外限制"],
   ];
-  return (
-    <div className="analysis-summary">
-      <div className="analysis-title"><Check size={15} weight="bold" />素材解析完成</div>
-      <p>已解析 20 条素材（口播 12 条，行动 8 条）</p>
-      <ul>
-        {rows.map(([Icon, text]) => <li key={text}><Icon size={18} />{text}</li>)}
-      </ul>
-      <button className="secondary-button" onClick={onEvidence}>查看选段依据<ArrowRight size={16} /></button>
-    </div>
-  );
+  return <div className="analysis-summary"><div className="analysis-title"><Check size={15} weight="bold" />素材解析完成</div><p>共发现 {report.total} 个视频素材</p><ul>{rows.map(([Icon, text]) => <li key={text}><Icon size={18} />{text}</li>)}</ul><button className="secondary-button" disabled={!edit} onClick={onEvidence}>查看选段依据<ArrowRight size={16} /></button></div>;
 }
 
 /**
- * 渲染视频预览与播放状态。
- * @param {{playing: boolean, onToggle: () => void}} props 播放状态和播放切换回调。
+ * 渲染真实FFmpeg预览视频或等待预览的空状态。
+ * @param {{previewUrl: string, subtitleCount: number}} props 预览媒体URL和字幕数量。
  * @returns {JSX.Element} 视频预览组件。
  */
-function VideoPreview({ playing, onToggle }) {
-  return (
-    <div className="video-preview">
-      <img src="/assets/teamwork-preview.png" alt="两位工人协作搬运行李箱" />
-      <div className="subtitle-overlay">靠谱团队，值得加入！</div>
-      <div className="video-controls">
-        <button aria-label={playing ? "暂停" : "播放"} onClick={onToggle}>
-          {playing ? <Pause weight="fill" /> : <Play weight="fill" />}
-        </button>
-        <span>{playing ? "0:08" : "0:00"} / 0:20</span>
-        <div className="video-progress"><span style={{ width: playing ? "40%" : "4%" }} /></div>
-        <SpeakerHigh size={18} />
-      </div>
-    </div>
-  );
+function VideoPreview({ previewUrl, subtitleCount }) {
+  if (!previewUrl) {
+    return <div className="video-preview empty-preview"><VideoCamera size={42} /><strong>真实预览将在这里出现</strong><span>预览由FFmpeg根据完整句时间线渲染</span></div>;
+  }
+  return <div className="video-preview"><video src={previewUrl} controls preload="metadata">当前系统无法播放预览视频。</video><div className="preview-badge">{subtitleCount} 条字幕 · 保留原声</div></div>;
 }
 
 /**
- * 渲染创作概览。
- * @param {{duration: string, narrative: string, materialSummary: string}} props 目标时长、叙事方式和素材摘要。
- * @returns {JSX.Element} 本次创作概览组件。
+ * 渲染本次真实创作参数概览。
+ * @param {{theme: string, duration: string, narrative: string, materialSummary: string, edit: Record<string, unknown> | null}} props 主题、时长、叙事、素材和剪辑。
+ * @returns {JSX.Element} 创作概览组件。
  */
-function CreationOverview({ duration, narrative, materialSummary }) {
-  const items = [
-    [Sparkle, "主题", "靠谱团队，值得加入"],
-    [Clock, "目标时长", duration],
-    [Folder, "素材来源", materialSummary],
-    [ListChecks, "叙事方式", narrative],
-    [ClosedCaptioning, "字幕", "自动字幕（保留原意）"],
-  ];
-  return (
-    <div className="overview">
-      <h3>本次创作概览</h3>
-      {items.map(([Icon, label, value]) => (
-        <div className="overview-row" key={label}>
-          <Icon size={15} /><span>{label}</span><strong>{value}</strong>
-        </div>
-      ))}
-      <time>分析完成时间：2026-08-14 11:32</time>
-    </div>
-  );
+function CreationOverview({ theme, duration, narrative, materialSummary, edit }) {
+  const clips = getVideoClips(edit);
+  const actualDuration = clips.reduce((total, clip) => total + clip.duration_ms, 0);
+  const items = [[Sparkle, "主题", theme], [Clock, "目标时长", duration], [Folder, "素材来源", materialSummary], [ListChecks, "叙事方式", narrative], [ClosedCaptioning, "实际成片", edit ? formatSeconds(actualDuration) : "等待生成"]];
+  return <div className="overview"><h3>本次创作概览</h3>{items.map(([Icon, label, value]) => <div className="overview-row" key={label}><Icon size={15} /><span>{label}</span><strong>{value}</strong></div>)}<time>{edit ? `规划方式：${edit.planning_method}` : "尚未生成剪辑方案"}</time></div>;
 }
 
 /**
- * 渲染选段依据弹窗。
- * @param {{onClose: () => void}} props 关闭弹窗的回调。
+ * 渲染后端返回的选段依据弹窗。
+ * @param {{edit: Record<string, unknown>, onClose: () => void}} props 真实剪辑记录和关闭回调。
  * @returns {JSX.Element} 选段依据弹窗。
  */
-function EvidenceDialog({ onClose }) {
-  return (
-    <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
-      <section className="evidence-dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="dialog-header"><div><h2>选段依据</h2><p>Agent 只从可信的完整句候选中选择和排序。</p></div><button onClick={onClose}><X size={21} /></button></div>
-        <div className="evidence-list">
-          <article><span>开场钩子 · 0–6秒</span><strong>“我们不只是在招人，更想找到一起把事情做好的人。”</strong><p>主题明确、表达完整，适合作为价值主张。</p></article>
-          <article><span>行动证明 · 6–15秒</span><strong>“大哥脚不方便，我来帮你把行李提上去。”</strong><p>画面与语言一致，能够证明团队氛围。</p></article>
-          <article><span>结尾号召 · 15–20秒</span><strong>“靠谱的团队，欢迎你加入我们。”</strong><p>保留原意，并承接招聘主题。</p></article>
-        </div>
-        <button className="primary compact" onClick={onClose}>知道了</button>
-      </section>
-    </div>
-  );
+function EvidenceDialog({ edit, onClose }) {
+  const roleNames = { hook: "开场钩子", background: "背景", point: "核心观点", explanation: "解释", example: "案例", conclusion: "总结", call_to_action: "行动引导" };
+  return <div className="modal-backdrop" role="presentation" onMouseDown={onClose}><section className="evidence-dialog" role="dialog" aria-modal="true" aria-labelledby="evidence-title" onMouseDown={(event) => event.stopPropagation()}><div className="dialog-header"><div><h2 id="evidence-title">选段依据</h2><p>以下内容来自本次完整句候选和叙事规划结果。</p></div><button aria-label="关闭选段依据" onClick={onClose}><X size={21} /></button></div><div className="evidence-list">{edit.selection_evidence?.map((item, index) => <article key={item.passage_id}><span>{roleNames[item.role] ?? item.role} · {formatSeconds(item.start_ms)}–{formatSeconds(item.end_ms)}</span><strong>{item.reason}</strong><p>来源片段 {index + 1} · {item.sentence_ids.length} 个完整句单元</p></article>)}</div>{edit.fallback_reason && <div className="evidence-warning"><WarningCircle />{edit.fallback_reason}</div>}<button className="primary compact" onClick={onClose}>知道了</button></section></div>;
 }
 
 /**
- * 渲染SuperAgent一步式创作主界面。
+ * 渲染SuperAgent单项目真实创作主界面。
  * @returns {JSX.Element} 视频创作桌面主界面。
  */
 export function App() {
   const [activeNav, setActiveNav] = useState("create");
   const [prompt, setPrompt] = useState(initialPrompt);
+  const [theme, setTheme] = useState("招聘");
   const [duration, setDuration] = useState("20秒");
   const [narrative, setNarrative] = useState("故事叙述");
   const [stage, setStage] = useState(0);
   const [generating, setGenerating] = useState(false);
-  const [playing, setPlaying] = useState(false);
+  const [workflowMessage, setWorkflowMessage] = useState("");
+  const [error, setError] = useState("");
+  const [report, setReport] = useState(null);
+  const [edit, setEdit] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState("");
   const [evidenceOpen, setEvidenceOpen] = useState(false);
-  const [materials, setMaterials] = useState([
-    { name: "招聘口播", countText: "12 条视频" },
-    { name: "帮工人提行李", countText: "8 条视频" },
-  ]);
-  const materialSummary = materials.length === 2 && materials[0].name === "招聘口播"
-    ? "2 个分组，共 20 条"
-    : `${materials.length} 个分组，等待解析`;
+  const [materials, setMaterials] = useState([]);
+  const materialSummary = materials.length ? `${materials.length} 个素材目录` : "尚未选择";
+  const subtitleCount = getSubtitleClips(edit).length;
 
   useEffect(() => {
     const webview = window.chrome?.webview;
     if (!webview) return undefined;
-
     /**
-     * 接收WPF返回的素材目录，并同步更新当前素材分组。
-     * @param {{data?: {type?: string, name?: string}}} event WebView2宿主消息事件。
+     * 接收WPF返回的素材、任务、预览和错误消息。
+     * @param {{data?: Record<string, unknown>}} event WebView2宿主消息事件。
      * @returns {void}
      */
     const handleHostMessage = (event) => {
-      if (event.data?.type === "materials-selected" && event.data.name) {
-        setMaterials([{ name: event.data.name, countText: "等待解析" }]);
+      const data = event.data ?? {};
+      if (data.type === "materials-selected") {
+        setMaterials([{ name: data.name, path: data.path, countText: "等待扫描" }]);
+        setReport(null); setEdit(null); setPreviewUrl(""); setStage(0); setError("");
+      } else if (data.type === "workflow-status") {
+        setGenerating(true); setStage(data.stage); setWorkflowMessage(data.message); setError("");
+      } else if (data.type === "generation-completed") {
+        setGenerating(false); setStage(2); setWorkflowMessage("真实预览已生成"); setReport(data.report); setEdit(data.edit); setPreviewUrl(data.previewUrl); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
+      } else if (data.type === "workflow-failed" || data.type === "bridge-unavailable") {
+        setGenerating(false); setError(data.message); setWorkflowMessage("");
+      } else if (data.type === "workflow-cancelled") {
+        setGenerating(false); setWorkflowMessage(data.message);
       }
     };
     webview.addEventListener("message", handleHostMessage);
     return () => webview.removeEventListener("message", handleHostMessage);
   }, []);
-  const buttonLabel = useMemo(() => {
-    if (generating) return "正在生成方案…";
-    if (stage === 3) return "导入剪映";
-    if (stage === 2) return "重新生成";
-    return "开始生成";
-  }, [generating, stage]);
 
-  /** 执行演示版Agent生成流程。 */
+  const buttonLabel = useMemo(() => {
+    if (generating) return "取消当前任务";
+    if (stage === 3) return "导入剪映";
+    if (edit) return "重新生成";
+    return "开始生成";
+  }, [edit, generating, stage]);
+
+  /** 提交真实生成任务或取消正在运行的任务。 */
   const handleGenerate = () => {
-    if (stage === 3) {
-      postHostMessage("import-jianying", { projectName: "SuperAgent 演示项目" });
-      return;
-    }
-    setGenerating(true);
-    setStage(1);
-    window.setTimeout(() => setStage(2), 650);
-    window.setTimeout(() => {
-      setGenerating(false);
-      setStage(2);
-    }, 1300);
+    if (generating) { postHostMessage("cancel-generation"); return; }
+    if (stage === 3) { postHostMessage("import-jianying", { projectName: "SuperAgent 演示项目", editId: edit?.id }); return; }
+    if (!prompt.trim()) { setError("请先描述视频主题、风格和希望表达的内容"); return; }
+    if (!materials.length) { setError("请先选择包含视频素材的文件夹"); return; }
+    setGenerating(true); setError(""); setReport(null); setEdit(null); setPreviewUrl(""); setStage(0); setWorkflowMessage("正在启动视频处理服务");
+    postHostMessage("start-generation", { requirement: prompt.trim(), theme, narrative, targetDurationMs: Number.parseInt(duration, 10) * 1000 });
   };
 
   /** 请求WPF宿主打开素材选择器。 */
   const handleChooseMaterials = () => postHostMessage("choose-materials");
 
-  /** 使用Agent建议优化当前自然语言需求。 */
+  /** 根据当前选择补充完整句、原声、去重和字幕约束。 */
   const handleOptimize = () => {
-    setPrompt("只使用「招聘口播」与「帮工人提行李」中表达完整、画面清晰的素材，制作20秒招聘短视频。按“团队价值—真实行动—加入邀请”组织，保留原声，删除重复表达并自动生成字幕。");
+    const base = prompt.trim() || `制作一个${duration}的${theme}主题视频，采用${narrative}。`;
+    setPrompt(`${base.replace(/[。；\s]+$/, "")}。优先选择表达完整且前后连贯的句子，删除重复观点，保留视频原声并自动生成同步字幕。`);
   };
 
-  return (
-    <div className="app-shell">
-      <Sidebar active={activeNav} onNavigate={setActiveNav} />
-      <main className="workspace">
-        <header className="hero">
-          <h1>用自然语言，创作专业视频</h1>
-          <p>告诉 SuperAgent 你想要什么主题、风格和时长，AI 帮你完成从策划到剪映导入。</p>
-        </header>
-
-        <section className="prompt-panel">
-          <textarea value={prompt} maxLength={500} onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" />
-          <div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能优化</button></div>
-          <div className="choices-row">
-            <ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value="招聘" onChange={() => {}} />
-            <ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} />
-            <ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} />
-          </div>
-          <div className="materials-row">
-            <div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>更换素材</button></div>
-            <div className="material-list">{materials.map((material) => <MaterialPill key={material.name} {...material} />)}</div>
-          </div>
-        </section>
-
-        <Safeguards />
-
-        <section className="result-panel">
-          <ProgressSteps current={stage} />
-          <div className="result-content">
-            <AnalysisSummary onEvidence={() => setEvidenceOpen(true)} />
-            <VideoPreview playing={playing} onToggle={() => setPlaying((value) => !value)} />
-            <CreationOverview duration={duration} narrative={narrative} materialSummary={materialSummary} />
-          </div>
-        </section>
-
-        <div className="primary-zone">
-          <button className="primary" disabled={generating} onClick={handleGenerate}>
-            {stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}
-          </button>
-          <span>{generating ? "Agent 正在分析完整句、主题与画面…" : "预计耗时 2–4 分钟"}</span>
-          {stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}
-        </div>
-      </main>
-      {evidenceOpen && <EvidenceDialog onClose={() => setEvidenceOpen(false)} />}
-    </div>
-  );
+  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={setActiveNav} /><main className="workspace"><header className="hero"><h1>用自然语言，创作专业视频</h1><p>选择本地素材并描述主题，SuperAgent 将真实执行转录、逻辑粗剪、预览和剪映导入。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={500} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能补全约束</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} /><ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={duration} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div></section><div className="primary-zone"><button className={generating ? "primary cancel" : "primary"} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}</div>;
 }

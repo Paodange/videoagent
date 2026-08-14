@@ -30,6 +30,8 @@ def _backend() -> SimpleNamespace:
         for name in names
     }
     values["_safe_error_message"] = lambda error: str(error)
+    values["_list_records"] = lambda kind: []
+    values["_authorized_project"] = lambda project_id: {"id": project_id}
     return SimpleNamespace(**values)
 
 
@@ -45,12 +47,29 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
 
     assert health["protocol_version"] == 1
     assert "edit.create_logical" in health["methods"]
+    assert "project.find_by_materials" in health["methods"]
     assert project == {
         "operation": "project_create",
         "name": "演示",
         "materials_dir": "materials",
         "output_dir": "output",
     }
+
+
+def test_find_project_by_materials_reuses_latest_authorized_project(tmp_path) -> None:
+    """验证桌面端可按素材目录复用最近项目及其分析缓存。"""
+    backend = _backend()
+    backend._list_records = lambda kind: [
+        {"id": "old", "materials_dir": str(tmp_path), "updated_at": "2026-01-01"},
+        {"id": "new", "materials_dir": str(tmp_path), "updated_at": "2026-08-14"},
+    ]
+    backend._authorized_project = lambda project_id: {"id": project_id, "authorized": True}
+
+    result = DesktopBridge(backend).dispatch(
+        "project.find_by_materials", {"materials_dir": str(tmp_path)}
+    )
+
+    assert result == {"project": {"id": "new", "authorized": True}}
 
 
 def test_handle_request_returns_structured_error() -> None:

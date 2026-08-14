@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import Any, TextIO
 
 from video_agent.mcp import server
@@ -35,7 +36,7 @@ class DesktopBridge:
     @property
     def methods(self) -> tuple[str, ...]:
         """返回桌面协议当前允许调用的方法名。"""
-        return tuple(sorted(("health", *self._handlers)))
+        return tuple(sorted(("health", "project.find_by_materials", *self._handlers)))
 
     def dispatch(self, method: str, params: dict[str, Any]) -> dict:
         """执行一个已经通过协议层校验的桌面请求。
@@ -54,10 +55,36 @@ class DesktopBridge:
             if params:
                 raise ValueError("health 不接受业务参数")
             return {"protocol_version": 1, "methods": list(self.methods)}
+        if method == "project.find_by_materials":
+            materials_dir = params.get("materials_dir")
+            if not isinstance(materials_dir, str) or not materials_dir.strip():
+                raise ValueError("materials_dir 不能为空")
+            return {"project": self._find_project_by_materials(Path(materials_dir))}
         handler = self._handlers.get(method)
         if handler is None:
             raise ValueError(f"不支持的桌面方法: {method}")
         return handler(**params)
+
+    def _find_project_by_materials(self, materials_dir: Path) -> dict | None:
+        """查找已授权同一素材目录的最新项目，供桌面端复用分析缓存。
+
+        参数:
+            materials_dir: 用户本次选择的素材目录。
+
+        返回:
+            最近更新且授权仍有效的项目记录；没有匹配项目时返回None。
+        """
+        target = materials_dir.resolve()
+        projects = sorted(
+            self._backend._list_records("projects"),
+            key=lambda item: item.get("updated_at", item.get("created_at", "")),
+            reverse=True,
+        )
+        for project in projects:
+            if Path(project.get("materials_dir", "")).resolve() != target:
+                continue
+            return self._backend._authorized_project(project["id"])
+        return None
 
     def handle_request(self, request: object) -> dict:
         """校验并处理一条桌面JSON请求，统一封装成功或失败响应。

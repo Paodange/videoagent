@@ -7,10 +7,21 @@ using Microsoft.Win32;
 namespace SuperAgent.Desktop;
 
 /// <summary>
-/// 承载SuperAgent创作界面的桌面主窗口，并提供WebView2与Windows原生能力之间的桥接。
+/// 承载SuperAgent创作界面的桌面主窗口，并编排真实素材分析、逻辑粗剪和预览任务。
 /// </summary>
 public partial class MainWindow : Window
 {
+    private readonly string _mediaRoot = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SuperAgent",
+        "desktop-output");
+    private DesktopBridgeClient? _bridge;
+    private CancellationTokenSource? _workflowCancellation;
+    private string? _materialsPath;
+    private string? _currentTaskId;
+    private string? _currentProjectId;
+    private string? _currentEditId;
+
     /// <summary>
     /// 初始化桌面主窗口。
     /// </summary>
@@ -20,7 +31,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 在窗口加载后初始化WebView2，并打开随应用发布的前端页面。
+    /// 初始化WebView2静态资源、媒体映射和Python桌面桥接进程。
     /// </summary>
     /// <param name="sender">触发加载事件的窗口对象。</param>
     /// <param name="e">窗口加载事件参数。</param>
@@ -33,21 +44,56 @@ public partial class MainWindow : Window
             throw new DirectoryNotFoundException($"未找到Web前端资源目录：{webRoot}");
         }
 
+        Directory.CreateDirectory(_mediaRoot);
         await Browser.EnsureCoreWebView2Async();
         Browser.CoreWebView2.SetVirtualHostNameToFolderMapping(
             "app.superagent.local",
             webRoot,
             CoreWebView2HostResourceAccessKind.DenyCors);
+        Browser.CoreWebView2.SetVirtualHostNameToFolderMapping(
+            "media.superagent.local",
+            _mediaRoot,
+            CoreWebView2HostResourceAccessKind.Allow);
         Browser.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
         Browser.Source = new Uri("https://app.superagent.local/index.html");
+
+        try
+        {
+            _bridge = DesktopBridgeClient.CreateDefault();
+            await _bridge.StartAsync();
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new
+            {
+                type = "bridge-unavailable",
+                message = $"视频处理服务启动失败：{error.Message}",
+            });
+        }
     }
 
     /// <summary>
-    /// 处理前端发来的原生能力请求，包括素材选择和剪映导入演示反馈。
+    /// 在窗口关闭时取消当前工作流并释放桌面桥接进程。
+    /// </summary>
+    /// <param name="sender">触发关闭事件的窗口对象。</param>
+    /// <param name="e">窗口关闭事件参数。</param>
+    private async void OnWindowClosed(object? sender, EventArgs e)
+    {
+        _workflowCancellation?.Cancel();
+        if (_bridge is not null)
+        {
+            await _bridge.DisposeAsync();
+        }
+    }
+
+    /// <summary>
+    /// 处理前端发来的素材选择、真实生成、取消和剪映导入请求。
     /// </summary>
     /// <param name="sender">发送消息的WebView2核心对象。</param>
     /// <param name="e">包含JSON消息内容的WebView2事件参数。</param>
-    private void OnWebMessageReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    private async void OnWebMessageReceived(
+        object? sender,
+        CoreWebView2WebMessageReceivedEventArgs e)
     {
         using var message = JsonDocument.Parse(e.WebMessageAsJson);
         if (!message.RootElement.TryGetProperty("type", out var typeElement))
@@ -60,6 +106,12 @@ public partial class MainWindow : Window
             case "choose-materials":
             case "open-material":
                 ChooseMaterialFolder();
+                break;
+            case "start-generation":
+                await StartGenerationAsync(message.RootElement);
+                break;
+            case "cancel-generation":
+                await CancelGenerationAsync();
                 break;
             case "import-jianying":
                 ShowJianyingImportConfirmation(message.RootElement);
@@ -82,17 +134,244 @@ public partial class MainWindow : Window
             return;
         }
 
-        var response = JsonSerializer.Serialize(new
+        _materialsPath = dialog.FolderName;
+        PostWebMessage(new
         {
             type = "materials-selected",
             path = dialog.FolderName,
             name = Path.GetFileName(dialog.FolderName),
         });
-        Browser.CoreWebView2.PostWebMessageAsJson(response);
     }
 
     /// <summary>
-    /// 展示剪映导入确认信息，明确演示版已进入桌面自动化交接节点。
+    /// 编排创建项目、扫描、分析、逻辑粗剪和预览渲染的单项目真实闭环。
+    /// </summary>
+    /// <param name="message">包含自然语言需求、时长、主题和叙事方式的前端消息。</param>
+    /// <returns>工作流完成或失败时结束的任务。</returns>
+    private async Task StartGenerationAsync(JsonElement message)
+    {
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
+
+        string requirement;
+        int targetDurationMs;
+        try
+        {
+            requirement = GetRequiredString(message, "requirement", "请先描述视频创作需求");
+            targetDurationMs = message.TryGetProperty("targetDurationMs", out var duration)
+                ? duration.GetInt32()
+                : 20000;
+            if (targetDurationMs <= 0)
+            {
+                throw new InvalidOperationException("目标时长必须大于零");
+            }
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+            return;
+        }
+        if (_materialsPath is null)
+        {
+            PostWorkflowFailure("请先选择包含视频素材的文件夹");
+            return;
+        }
+        if (_bridge is null)
+        {
+            PostWorkflowFailure("视频处理服务尚未就绪，请重新启动应用");
+            return;
+        }
+
+        var theme = GetOptionalString(message, "theme", "未指定");
+        var narrative = GetOptionalString(message, "narrative", "故事叙述");
+        var enrichedRequirement = $"主题：{theme}；叙事方式：{narrative}；用户需求：{requirement}";
+        var outputDirectory = Path.Combine(
+            _mediaRoot,
+            DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+        _workflowCancellation = new CancellationTokenSource();
+        var cancellationToken = _workflowCancellation.Token;
+
+        try
+        {
+            PostWorkflowStatus(0, "running", "正在创建项目并校验素材目录");
+            using var existing = await _bridge.InvokeAsync(
+                "project.find_by_materials",
+                new { materials_dir = _materialsPath },
+                cancellationToken);
+            var existingProject = existing.RootElement.GetProperty("project");
+            if (existingProject.ValueKind == JsonValueKind.Null)
+            {
+                Directory.CreateDirectory(outputDirectory);
+                using var created = await _bridge.InvokeAsync(
+                    "project.create",
+                    new
+                    {
+                        name = $"桌面创作 {DateTime.Now:yyyy-MM-dd HH:mm}",
+                        materials_dir = _materialsPath,
+                        output_dir = outputDirectory,
+                        allow_remote_visual_analysis = false,
+                    },
+                    cancellationToken);
+                _currentProjectId = created.RootElement.GetProperty("id").GetString();
+            }
+            else
+            {
+                _currentProjectId = existingProject.GetProperty("id").GetString();
+                PostWorkflowStatus(0, "running", "已找到同一素材项目，正在复用分析缓存");
+            }
+            var projectId = _currentProjectId
+                ?? throw new InvalidOperationException("后端未返回项目ID");
+
+            using var scan = await _bridge.InvokeAsync(
+                "project.scan",
+                new { project_id = projectId },
+                cancellationToken);
+            await WaitForTaskAsync(
+                scan.RootElement.GetProperty("id").GetString()!,
+                0,
+                cancellationToken);
+
+            using var analyze = await _bridge.InvokeAsync(
+                "project.analyze",
+                new
+                {
+                    project_id = projectId,
+                    force = false,
+                    enable_transcription = true,
+                    enable_vision = false,
+                },
+                cancellationToken);
+            await WaitForTaskAsync(
+                analyze.RootElement.GetProperty("id").GetString()!,
+                0,
+                cancellationToken);
+
+            using var report = await _bridge.InvokeAsync(
+                "project.analysis_report",
+                new { project_id = projectId },
+                cancellationToken);
+            PostWorkflowStatus(1, "running", "正在保护完整句、去重并组织叙事");
+            using var edit = await _bridge.InvokeAsync(
+                "edit.create_logical",
+                new
+                {
+                    project_id = projectId,
+                    requirement = enrichedRequirement,
+                    target_duration_ms = targetDurationMs,
+                    max_passage_duration_ms = 15000,
+                },
+                cancellationToken);
+            _currentEditId = edit.RootElement.GetProperty("id").GetString();
+
+            PostWorkflowStatus(2, "running", "正在用FFmpeg渲染真实预览");
+            using var render = await _bridge.InvokeAsync(
+                "edit.render_preview",
+                new { edit_id = _currentEditId },
+                cancellationToken);
+            var renderStatus = await WaitForTaskAsync(
+                render.RootElement.GetProperty("id").GetString()!,
+                2,
+                cancellationToken);
+            var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
+                ?? throw new InvalidOperationException("预览任务未返回输出文件");
+            var previewUrl = PrepareMediaUrl(previewPath, _currentEditId!);
+
+            PostWebMessage(new
+            {
+                type = "generation-completed",
+                stage = 2,
+                projectId,
+                editId = _currentEditId,
+                previewUrl,
+                report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
+                edit = JsonSerializer.Deserialize<object>(edit.RootElement.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消当前创作任务" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
+            _currentTaskId = null;
+            _workflowCancellation.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 轮询后端异步任务直到完成，并把真实状态同步给Web界面。
+    /// </summary>
+    /// <param name="taskId">后端异步任务ID。</param>
+    /// <param name="stage">当前界面步骤的零基索引。</param>
+    /// <param name="cancellationToken">取消轮询的令牌。</param>
+    /// <returns>最终任务记录的独立JSON元素。</returns>
+    /// <exception cref="InvalidOperationException">任务失败、被取消或状态异常时抛出。</exception>
+    private async Task<JsonElement> WaitForTaskAsync(
+        string taskId,
+        int stage,
+        CancellationToken cancellationToken)
+    {
+        if (_bridge is null)
+        {
+            throw new InvalidOperationException("视频处理服务尚未就绪");
+        }
+
+        _currentTaskId = taskId;
+        while (true)
+        {
+            using var task = await _bridge.InvokeAsync(
+                "task.status",
+                new { task_id = taskId },
+                cancellationToken);
+            var root = task.RootElement;
+            var status = root.GetProperty("status").GetString() ?? "unknown";
+            var message = root.TryGetProperty("message", out var messageElement)
+                ? messageElement.GetString() ?? "任务处理中"
+                : "任务处理中";
+            PostWorkflowStatus(stage, status, message, taskId);
+            if (status == "completed")
+            {
+                return root.Clone();
+            }
+            if (status is "failed" or "cancelled" or "interrupted")
+            {
+                throw new InvalidOperationException(message);
+            }
+            await Task.Delay(500, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    /// 请求取消当前桌面工作流和正在运行的后端任务。
+    /// </summary>
+    /// <returns>取消请求提交完成时结束的任务。</returns>
+    private async Task CancelGenerationAsync()
+    {
+        _workflowCancellation?.Cancel();
+        if (_bridge is not null && _currentTaskId is not null)
+        {
+            try
+            {
+                using var _ = await _bridge.InvokeAsync(
+                    "task.cancel",
+                    new { task_id = _currentTaskId });
+            }
+            catch (InvalidOperationException)
+            {
+                // 本地取消已经生效，后端任务可能恰好完成，无需覆盖原始结果。
+            }
+        }
+    }
+
+    /// <summary>
+    /// 展示剪映导入确认信息，明确当前剪辑已进入高风险自动化交接节点。
     /// </summary>
     /// <param name="message">包含项目名称等导入上下文的前端消息。</param>
     private void ShowJianyingImportConfirmation(JsonElement message)
@@ -101,9 +380,122 @@ public partial class MainWindow : Window
             ? nameElement.GetString()
             : "SuperAgent 演示项目";
         MessageBox.Show(
-            $"“{projectName}”已准备完成。\n\n下一步将调用现有剪映 10.7 UI 自动化流程创建草稿并导入片段与字幕。",
+            $"“{projectName}”已准备完成。\n\n下一阶段将接通现有剪映 10.7 UI 自动化流程。",
             "准备导入剪映",
             MessageBoxButton.OK,
             MessageBoxImage.Information);
+    }
+
+    /// <summary>
+    /// 将授权输出目录内的媒体文件转换为WebView2可读取的虚拟域名URL。
+    /// </summary>
+    /// <param name="path">后端返回的本地媒体绝对路径。</param>
+    /// <returns>指向media.superagent.local的转义URL。</returns>
+    /// <exception cref="InvalidOperationException">媒体文件不在桌面授权输出根目录时抛出。</exception>
+    private string CreateMediaUrl(string path)
+    {
+        var relative = Path.GetRelativePath(_mediaRoot, Path.GetFullPath(path));
+        if (relative.StartsWith("..", StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("预览文件超出桌面输出目录授权范围");
+        }
+        var segments = relative.Split(Path.DirectorySeparatorChar)
+            .Select(Uri.EscapeDataString);
+        return $"https://media.superagent.local/{string.Join('/', segments)}";
+    }
+
+    /// <summary>
+    /// 将项目输出预览复制到WebView2授权媒体目录并生成播放URL。
+    /// </summary>
+    /// <param name="path">后端渲染的预览绝对路径。</param>
+    /// <param name="editId">用于生成稳定预览文件名的剪辑ID。</param>
+    /// <returns>WebView2可直接播放的虚拟域名URL。</returns>
+    /// <exception cref="FileNotFoundException">后端预览文件不存在时抛出。</exception>
+    private string PrepareMediaUrl(string path, string editId)
+    {
+        var source = Path.GetFullPath(path);
+        if (!File.Exists(source))
+        {
+            throw new FileNotFoundException("后端没有生成预览文件", source);
+        }
+        var previewDirectory = Path.Combine(_mediaRoot, "previews");
+        Directory.CreateDirectory(previewDirectory);
+        var destination = Path.Combine(previewDirectory, $"{editId}.mp4");
+        if (!string.Equals(source, destination, StringComparison.OrdinalIgnoreCase))
+        {
+            File.Copy(source, destination, overwrite: true);
+        }
+        return CreateMediaUrl(destination);
+    }
+
+    /// <summary>
+    /// 从前端消息读取必填非空字符串。
+    /// </summary>
+    /// <param name="message">前端JSON消息。</param>
+    /// <param name="property">待读取的属性名称。</param>
+    /// <param name="errorMessage">属性缺失或为空时的错误信息。</param>
+    /// <returns>去除首尾空白后的字符串。</returns>
+    /// <exception cref="InvalidOperationException">属性缺失或为空时抛出。</exception>
+    private static string GetRequiredString(
+        JsonElement message,
+        string property,
+        string errorMessage)
+    {
+        var value = GetOptionalString(message, property, string.Empty).Trim();
+        return value.Length > 0 ? value : throw new InvalidOperationException(errorMessage);
+    }
+
+    /// <summary>
+    /// 从前端消息读取可选字符串。
+    /// </summary>
+    /// <param name="message">前端JSON消息。</param>
+    /// <param name="property">待读取的属性名称。</param>
+    /// <param name="fallback">属性缺失时使用的默认值。</param>
+    /// <returns>消息中的字符串或默认值。</returns>
+    private static string GetOptionalString(
+        JsonElement message,
+        string property,
+        string fallback)
+    {
+        return message.TryGetProperty(property, out var element)
+            ? element.GetString() ?? fallback
+            : fallback;
+    }
+
+    /// <summary>
+    /// 向WebView2前端发送可JSON序列化的业务消息。
+    /// </summary>
+    /// <param name="payload">待发送的消息对象。</param>
+    private void PostWebMessage(object payload)
+    {
+        if (Browser.CoreWebView2 is not null)
+        {
+            Browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload));
+        }
+    }
+
+    /// <summary>
+    /// 向前端发送真实工作流状态。
+    /// </summary>
+    /// <param name="stage">当前界面步骤的零基索引。</param>
+    /// <param name="status">后端任务状态。</param>
+    /// <param name="message">用户可读的状态说明。</param>
+    /// <param name="taskId">可选的后端任务ID。</param>
+    private void PostWorkflowStatus(
+        int stage,
+        string status,
+        string message,
+        string? taskId = null)
+    {
+        PostWebMessage(new { type = "workflow-status", stage, status, message, taskId });
+    }
+
+    /// <summary>
+    /// 向前端发送工作流失败信息。
+    /// </summary>
+    /// <param name="message">已经安全处理的用户可读错误说明。</param>
+    private void PostWorkflowFailure(string message)
+    {
+        PostWebMessage(new { type = "workflow-failed", message });
     }
 }

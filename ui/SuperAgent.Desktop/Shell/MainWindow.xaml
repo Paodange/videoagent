@@ -9,7 +9,8 @@
         MinHeight="760"
         Background="#F8FAFC"
         WindowStartupLocation="CenterScreen"
-        Loaded="OnWindowLoaded">
+        Loaded="OnWindowLoaded"
+        Closed="OnWindowClosed">
     <Grid>
         <wv2:WebView2 x:Name="Browser" DefaultBackgroundColor="#F8FAFC" />
     </Grid>
