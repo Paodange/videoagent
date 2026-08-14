@@ -3,15 +3,19 @@ import {
   ArrowDown,
   ArrowRight,
   ArrowUp,
+  ArrowsClockwise,
+  Brain,
   Check,
   Clock,
   ClosedCaptioning,
   Folder,
   FolderOpen,
+  FloppyDisk,
   Gear,
   ImageSquare,
   ListChecks,
   MagicWand,
+  PlugsConnected,
   Plus,
   ShieldCheck,
   Sparkle,
@@ -25,6 +29,14 @@ import {
 
 const initialPrompt = "";
 const stages = ["解析素材", "生成叙事方案", "预览", "导入剪映"];
+const narrativeRoleNames = { hook: "开场钩子", background: "背景", point: "核心观点", explanation: "解释", example: "案例", conclusion: "总结", call_to_action: "行动引导" };
+const defaultModelSettings = { mode: "offline", provider: "none", base_url: "", model: "", api_key_configured: false, whisper_model: "", require_ai_narrative: false, model_ready: false };
+const providerPresets = {
+  bailian: { mode: "cloud_model", base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  mimo: { mode: "cloud_model", base_url: "https://api.xiaomimimo.com/v1", model: "mimo-v2.5-pro" },
+  custom: {},
+  none: { mode: "offline", base_url: "", model: "" },
+};
 
 /**
  * 向WPF宿主发送原生能力或视频工作流请求。
@@ -208,8 +220,7 @@ function CreationOverview({ theme, duration, narrative, materialSummary, edit })
  * @returns {JSX.Element} 选段依据弹窗。
  */
 function EvidenceDialog({ edit, onClose }) {
-  const roleNames = { hook: "开场钩子", background: "背景", point: "核心观点", explanation: "解释", example: "案例", conclusion: "总结", call_to_action: "行动引导" };
-  return <div className="modal-backdrop" role="presentation" onMouseDown={onClose}><section className="evidence-dialog" role="dialog" aria-modal="true" aria-labelledby="evidence-title" onMouseDown={(event) => event.stopPropagation()}><div className="dialog-header"><div><h2 id="evidence-title">选段依据</h2><p>以下内容来自本次完整句候选和叙事规划结果。</p></div><button aria-label="关闭选段依据" onClick={onClose}><X size={21} /></button></div><div className="evidence-list">{edit.selection_evidence?.map((item, index) => <article key={item.passage_id}><span>{roleNames[item.role] ?? item.role} · {formatSeconds(item.start_ms)}–{formatSeconds(item.end_ms)}</span><strong>{item.reason}</strong><p>来源片段 {index + 1} · {item.sentence_ids.length} 个完整句单元</p></article>)}</div>{edit.fallback_reason && <div className="evidence-warning"><WarningCircle />{edit.fallback_reason}</div>}<button className="primary compact" onClick={onClose}>知道了</button></section></div>;
+  return <div className="modal-backdrop" role="presentation" onMouseDown={onClose}><section className="evidence-dialog" role="dialog" aria-modal="true" aria-labelledby="evidence-title" onMouseDown={(event) => event.stopPropagation()}><div className="dialog-header"><div><h2 id="evidence-title">选段依据</h2><p>以下内容来自本次完整句候选和叙事规划结果。</p></div><button aria-label="关闭选段依据" onClick={onClose}><X size={21} /></button></div><div className="evidence-list">{edit.selection_evidence?.map((item, index) => <article key={item.passage_id}><span>{narrativeRoleNames[item.role] ?? item.role} · {formatSeconds(item.start_ms)}–{formatSeconds(item.end_ms)}</span><strong>{item.reason}</strong><p>来源片段 {index + 1} · {item.sentence_ids.length} 个完整句单元</p></article>)}</div>{edit.fallback_reason && <div className="evidence-warning"><WarningCircle />{edit.fallback_reason}</div>}<button className="primary compact" onClick={onClose}>知道了</button></section></div>;
 }
 
 /**
@@ -259,6 +270,26 @@ function ClipEditor({ edit, busy, onRevise }) {
 }
 
 /**
+ * 渲染桌面文本模型、语音识别和AI降级策略设置页。
+ * @param {{settings: Record<string, unknown>, apiKey: string, busy: boolean, message: string, error: string, onChange: (field: string, value: unknown) => void, onApiKeyChange: (value: string) => void, onProviderChange: (provider: string) => void, onTest: () => void, onSave: () => void, onBack: () => void}} props 设置状态与操作回调。
+ * @returns {JSX.Element} 模型设置页面。
+ */
+function SettingsPage({ settings, apiKey, busy, message, error, onChange, onApiKeyChange, onProviderChange, onTest, onSave, onBack }) {
+  const modelEnabled = settings.mode !== "offline";
+  return <section className="settings-page"><header className="settings-header"><div><span className="eyebrow"><Brain />P0.1 AI 配置</span><h1>模型与叙事设置</h1><p>配置后，SuperAgent 会先汇总素材文案，再由 AI 生成叙事方案供你确认。</p></div><button className="secondary-button settings-back" onClick={onBack}>返回创作</button></header>{error && <div className="error-banner" role="alert"><WarningCircle />{error}</div>}{message && <div className="settings-success" role="status"><Check />{message}</div>}<div className="settings-grid"><section className="settings-card"><div className="settings-card-title"><PlugsConnected /><div><h2>文本模型</h2><p>支持 OpenAI-compatible Chat Completions 接口</p></div><span className={settings.model_ready ? "status-chip ready" : "status-chip"}>{settings.model_ready ? "已就绪" : "未就绪"}</span></div><label>运行模式<select value={settings.mode} disabled={busy} onChange={(event) => onChange("mode", event.target.value)}><option value="offline">离线规则模式</option><option value="local_model">本地模型</option><option value="cloud_model">云端模型</option></select></label><label>模型供应商<select value={settings.provider} disabled={busy} onChange={(event) => onProviderChange(event.target.value)}><option value="none">不使用模型</option><option value="bailian">阿里云百炼</option><option value="mimo">小米 MiMo</option><option value="custom">自定义 OpenAI-compatible</option></select></label><label>Base URL<input value={settings.base_url} disabled={busy || !modelEnabled} onChange={(event) => onChange("base_url", event.target.value)} placeholder="https://provider.example/v1" /></label><label>模型名称<input value={settings.model} disabled={busy || !modelEnabled} onChange={(event) => onChange("model", event.target.value)} placeholder="例如 qwen-plus" /></label><label>API Key<input type="password" value={apiKey} disabled={busy || !modelEnabled} onChange={(event) => onApiKeyChange(event.target.value)} placeholder={settings.api_key_configured ? "已配置，留空则保留" : "云模型必须填写"} /></label><div className="settings-actions"><button className="secondary-button" disabled={busy || !modelEnabled} onClick={onTest}><PlugsConnected />测试连接</button><button className="primary settings-save" disabled={busy} onClick={onSave}><FloppyDisk />保存设置</button></div></section><section className="settings-card"><div className="settings-card-title"><ClosedCaptioning /><div><h2>语音与叙事策略</h2><p>控制文案提取和模型不可用时的行为</p></div></div><label>本地语音识别模型<select value={settings.whisper_model} disabled={busy} onChange={(event) => onChange("whisper_model", event.target.value)}><option value="">暂不启用（仅复用已有转录）</option><option value="small">标准识别 small</option><option value="large-v3-turbo">高质量 large-v3-turbo</option></select></label><label className="policy-toggle"><input type="checkbox" checked={settings.require_ai_narrative} disabled={busy} onChange={(event) => onChange("require_ai_narrative", event.target.checked)} /><span><strong>必须使用 AI 生成叙事</strong><small>模型未配置或调用失败时停止任务，不使用规则静默降级。</small></span></label><div className="settings-note"><ShieldCheck /><p>完整句边界、候选ID和素材时间范围始终由本地代码校验。模型只能选择真实文案，不能生成素材中不存在的台词。</p></div></section></div></section>;
+}
+
+/**
+ * 渲染AI生成的待确认叙事方案及逐段原文证据。
+ * @param {{plan: Record<string, unknown>, busy: boolean, onConfirm: () => void, onRegenerate: () => void, onClose: () => void}} props 叙事方案、忙碌状态和操作回调。
+ * @returns {JSX.Element} 叙事确认弹窗。
+ */
+function NarrativePlanDialog({ plan, busy, onConfirm, onRegenerate, onClose }) {
+  const isAi = plan.planning_method === "model_narrative";
+  return <div className="modal-backdrop" role="presentation"><section className="narrative-dialog" role="dialog" aria-modal="true" aria-labelledby="narrative-title"><div className="dialog-header"><div><span className={isAi ? "status-chip ready" : "status-chip warning"}><Brain />{isAi ? "AI 叙事方案" : "规则降级方案"}</span><h2 id="narrative-title">确认叙事后再开始剪辑</h2><p>AI 从 {plan.candidate_count} 个完整句候选中选出 {plan.slots?.length ?? 0} 段，预计 {formatSeconds(plan.actual_duration_ms)}。</p></div><button aria-label="关闭叙事方案" disabled={busy} onClick={onClose}><X /></button></div>{plan.fallback_reason && <div className="evidence-warning"><WarningCircle />{plan.fallback_reason}</div>}<div className="narrative-slots">{plan.slots?.map((slot, index) => <article key={slot.passage_id}><div className="narrative-order">{index + 1}</div><div><span>{narrativeRoleNames[slot.role] ?? slot.role} · {formatSeconds(slot.duration_ms)}</span><blockquote>{slot.text}</blockquote><p>{slot.reason}</p></div></article>)}</div>{Boolean(plan.missing_roles?.length || plan.reshoot_suggestions?.length) && <div className="narrative-gaps"><strong>素材提示</strong>{plan.missing_roles?.length > 0 && <span>缺少：{plan.missing_roles.map((role) => narrativeRoleNames[role] ?? role).join("、")}</span>}{plan.reshoot_suggestions?.map((item) => <span key={item}>{item}</span>)}</div>}<div className="dialog-actions"><button className="secondary-button" disabled={busy} onClick={onRegenerate}><ArrowsClockwise />重新生成</button><button className="primary" disabled={busy} onClick={onConfirm}><Check />确认方案并剪辑</button></div></section></div>;
+}
+
+/**
  * 渲染SuperAgent单项目真实创作主界面。
  * @returns {JSX.Element} 视频创作桌面主界面。
  */
@@ -278,7 +309,14 @@ export function App() {
   const [edit, setEdit] = useState(null);
   const [previewUrl, setPreviewUrl] = useState("");
   const [evidenceOpen, setEvidenceOpen] = useState(false);
+  const [narrativePlan, setNarrativePlan] = useState(null);
+  const [narrativePlanOpen, setNarrativePlanOpen] = useState(false);
   const [materials, setMaterials] = useState([]);
+  const [modelSettings, setModelSettings] = useState(defaultModelSettings);
+  const [modelApiKey, setModelApiKey] = useState("");
+  const [settingsBusy, setSettingsBusy] = useState(false);
+  const [settingsMessage, setSettingsMessage] = useState("");
+  const [settingsError, setSettingsError] = useState("");
   const materialSummary = materials.length ? `${materials.length} 个素材目录` : "尚未选择";
   const subtitleCount = getSubtitleClips(edit).length;
 
@@ -294,11 +332,13 @@ export function App() {
       const data = event.data ?? {};
       if (data.type === "materials-selected") {
         setMaterials([{ name: data.name, path: data.path, countText: "等待扫描" }]);
-        setReport(null); setEdit(null); setPreviewUrl(""); setStage(0); setError("");
+        setReport(null); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setStage(0); setError("");
       } else if (data.type === "workflow-status") {
         setGenerating(data.stage < 3); setImporting(data.stage === 3); setStage(data.stage); setWorkflowMessage(data.message); setError("");
+      } else if (data.type === "narrative-plan-ready") {
+        setGenerating(false); setImporting(false); setStage(1); setWorkflowMessage("叙事方案已生成，等待确认"); if (data.report) { setReport(data.report); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` }))); } setNarrativePlan(data.plan); setNarrativePlanOpen(true); setError("");
       } else if (data.type === "generation-completed") {
-        setGenerating(false); setImporting(false); setStage(2); setWorkflowMessage("真实预览已生成"); setReport(data.report); setEdit(data.edit); setPreviewUrl(data.previewUrl); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
+        setGenerating(false); setImporting(false); setStage(2); setWorkflowMessage("真实预览已生成"); if (data.report) setReport(data.report); setEdit(data.edit); setNarrativePlan(null); setNarrativePlanOpen(false); setPreviewUrl(data.previewUrl); if (data.report) setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
       } else if (data.type === "revision-completed") {
         setGenerating(false); setImporting(false); setStage(2); setWorkflowMessage("片段修订完成，预览已更新"); setEdit(data.edit); setPreviewUrl(data.previewUrl); setError("");
       } else if (data.type === "jianying-import-completed") {
@@ -311,6 +351,12 @@ export function App() {
         setGenerating(false); setImporting(false); setError(data.message); setWorkflowMessage("");
       } else if (data.type === "workflow-cancelled") {
         setGenerating(false); setImporting(false); setWorkflowMessage(data.message);
+      } else if (data.type === "model-settings-loaded" || data.type === "model-settings-saved") {
+        setModelSettings({ ...defaultModelSettings, ...data.settings }); setModelApiKey(""); setSettingsBusy(false); setSettingsError(""); setSettingsMessage(data.message ?? "");
+      } else if (data.type === "model-settings-tested") {
+        setSettingsBusy(false); setSettingsError(""); setSettingsMessage(data.result.message);
+      } else if (data.type === "model-settings-failed") {
+        setSettingsBusy(false); setSettingsMessage(""); setSettingsError(data.message);
       }
     };
     webview.addEventListener("message", handleHostMessage);
@@ -321,21 +367,23 @@ export function App() {
     if (importing) return "正在导入剪映";
     if (generating) return "取消当前任务";
     if (stage === 3) return "导入剪映";
+    if (narrativePlan && !edit) return "查看叙事方案";
     if (edit) return "重新生成";
     return "开始生成";
-  }, [edit, generating, importing, stage]);
+  }, [edit, generating, importing, narrativePlan, stage]);
 
   /** 提交真实生成任务或取消正在运行的任务。 */
   const handleGenerate = () => {
     if (importing) return;
     if (generating) { postHostMessage("cancel-generation"); return; }
+    if (narrativePlan && !edit) { setNarrativePlanOpen(true); return; }
     if (stage === 3) {
       if (!jianyingProjectName.trim()) { setError("请输入当前已打开的剪映草稿名称"); return; }
       postHostMessage("import-jianying", { projectName: jianyingProjectName.trim(), editId: edit?.id }); return;
     }
     if (!prompt.trim()) { setError("请先描述视频主题、风格和希望表达的内容"); return; }
     if (!materials.length) { setError("请先选择包含视频素材的文件夹"); return; }
-    setGenerating(true); setError(""); setReport(null); setEdit(null); setPreviewUrl(""); setStage(0); setWorkflowMessage("正在启动视频处理服务");
+    setGenerating(true); setError(""); setReport(null); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setStage(0); setWorkflowMessage("正在启动视频处理服务");
     postHostMessage("start-generation", { requirement: prompt.trim(), theme, narrative, targetDurationMs: Number.parseInt(duration, 10) * 1000 });
   };
 
@@ -355,5 +403,50 @@ export function App() {
     postHostMessage("revise-edit", { editId: edit.id, reason, operations: [operation] });
   };
 
-  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={setActiveNav} /><main className="workspace"><header className="hero"><h1>用自然语言，创作专业视频</h1><p>选择本地素材并描述主题，SuperAgent 将真实执行转录、逻辑粗剪、预览和剪映导入。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={500} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能补全约束</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} /><ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={duration} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div><ClipEditor edit={edit} busy={generating || importing} onRevise={handleRevise} /></section><div className="primary-zone">{stage === 3 && <label className="jianying-target">目标剪映草稿<input value={jianyingProjectName} maxLength={80} disabled={importing} onChange={(event) => setJianyingProjectName(event.target.value)} placeholder="请输入当前已打开的草稿名称" /></label>}<button className={generating ? "primary cancel" : "primary"} disabled={importing} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}</div>;
+  /** 确认AI叙事方案并请求宿主创建时间线与预览。 */
+  const handleConfirmNarrative = () => {
+    if (!narrativePlan || generating) return;
+    setGenerating(true); setNarrativePlanOpen(false); setWorkflowMessage("正在按确认方案创建时间线");
+    postHostMessage("confirm-narrative-plan", { planId: narrativePlan.id });
+  };
+
+  /** 使用当前需求和已分析转录重新调用叙事规划。 */
+  const handleRegenerateNarrative = () => {
+    if (generating) return;
+    setGenerating(true); setNarrativePlanOpen(false); setWorkflowMessage("正在重新生成叙事方案");
+    postHostMessage("regenerate-narrative", { requirement: prompt.trim(), theme, narrative, targetDurationMs: Number.parseInt(duration, 10) * 1000 });
+  };
+
+  /**
+   * 更新设置页中的单个模型字段。
+   * @param {string} field 待更新字段名。
+   * @param {unknown} value 新字段值。
+   */
+  const handleModelSettingChange = (field, value) => setModelSettings((current) => ({ ...current, [field]: value }));
+
+  /**
+   * 应用供应商预设并保留可继续修改的模型字段。
+   * @param {string} provider 供应商标识。
+   */
+  const handleProviderChange = (provider) => setModelSettings((current) => ({ ...current, provider, ...(providerPresets[provider] ?? {}) }));
+
+  /**
+   * 组装不会回传既有密钥原文的模型设置草稿。
+   * @returns {Record<string, unknown>} 待测试或保存的模型设置。
+   */
+  const modelSettingsPayload = () => ({ mode: modelSettings.mode, provider: modelSettings.provider, base_url: modelSettings.base_url, model: modelSettings.model, api_key: modelApiKey, whisper_model: modelSettings.whisper_model, require_ai_narrative: modelSettings.require_ai_narrative });
+
+  /** 测试尚未保存的模型连接参数。 */
+  const handleTestModel = () => { setSettingsBusy(true); setSettingsError(""); setSettingsMessage("正在测试模型连接..."); postHostMessage("test-model-settings", { settings: modelSettingsPayload() }); };
+
+  /** 保存模型、语音识别和AI降级策略。 */
+  const handleSaveModel = () => { setSettingsBusy(true); setSettingsError(""); setSettingsMessage("正在保存模型设置..."); postHostMessage("save-model-settings", { settings: modelSettingsPayload() }); };
+
+  /**
+   * 切换桌面导航，并在进入设置页时刷新真实配置。
+   * @param {string} target 目标导航ID。
+   */
+  const handleNavigate = (target) => { setActiveNav(target); if (target === "settings") postHostMessage("load-model-settings"); };
+
+  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : <><header className="hero"><div className="hero-title-row"><h1>用自然语言，创作专业视频</h1><button className={modelSettings.model_ready ? "model-badge ready" : "model-badge"} onClick={() => handleNavigate("settings")}><Brain />{modelSettings.model_ready ? modelSettings.model : "未配置AI模型"}</button></div><p>先提取素材文案，由 AI 生成叙事方案供你确认，再创建可编辑视频。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={500} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能补全约束</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} /><ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={duration} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div><ClipEditor edit={edit} busy={generating || importing} onRevise={handleRevise} /></section><div className="primary-zone">{stage === 3 && <label className="jianying-target">目标剪映草稿<input value={jianyingProjectName} maxLength={80} disabled={importing} onChange={(event) => setJianyingProjectName(event.target.value)} placeholder="请输入当前已打开的草稿名称" /></label>}<button className={generating ? "primary cancel" : "primary"} disabled={importing} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></>}</main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}{narrativePlanOpen && narrativePlan && <NarrativePlanDialog plan={narrativePlan} busy={generating} onConfirm={handleConfirmNarrative} onRegenerate={handleRegenerateNarrative} onClose={() => setNarrativePlanOpen(false)} />}</div>;
 }

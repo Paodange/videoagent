@@ -21,6 +21,7 @@ public partial class MainWindow : Window
     private string? _currentTaskId;
     private string? _currentProjectId;
     private string? _currentEditId;
+    private string? _currentNarrativePlanId;
     private string? _preparedJianyingEditId;
     private string? _preparedJianyingPackage;
     private string? _preparedJianyingProjectName;
@@ -64,6 +65,7 @@ public partial class MainWindow : Window
         {
             _bridge = DesktopBridgeClient.CreateDefault();
             await _bridge.StartAsync();
+            await LoadModelSettingsAsync();
         }
         catch (Exception error)
         {
@@ -113,6 +115,12 @@ public partial class MainWindow : Window
             case "start-generation":
                 await StartGenerationAsync(message.RootElement);
                 break;
+            case "regenerate-narrative":
+                await RegenerateNarrativeAsync(message.RootElement);
+                break;
+            case "confirm-narrative-plan":
+                await ConfirmNarrativePlanAsync(message.RootElement);
+                break;
             case "cancel-generation":
                 await CancelGenerationAsync();
                 break;
@@ -121,6 +129,15 @@ public partial class MainWindow : Window
                 break;
             case "import-jianying":
                 await RunJianyingImportAsync(message.RootElement);
+                break;
+            case "load-model-settings":
+                await LoadModelSettingsAsync();
+                break;
+            case "save-model-settings":
+                await SaveModelSettingsAsync(message.RootElement);
+                break;
+            case "test-model-settings":
+                await TestModelSettingsAsync(message.RootElement);
                 break;
         }
     }
@@ -343,8 +360,8 @@ public partial class MainWindow : Window
                 new { project_id = projectId },
                 cancellationToken);
             PostWorkflowStatus(1, "running", "正在保护完整句、去重并组织叙事");
-            using var edit = await _bridge.InvokeAsync(
-                "edit.create_logical",
+            using var plan = await _bridge.InvokeAsync(
+                "edit.plan_logical",
                 new
                 {
                     project_id = projectId,
@@ -353,33 +370,16 @@ public partial class MainWindow : Window
                     max_passage_duration_ms = 15000,
                 },
                 cancellationToken);
-            _currentEditId = edit.RootElement.GetProperty("id").GetString();
-            _preparedJianyingEditId = null;
-            _preparedJianyingPackage = null;
-            _preparedJianyingProjectName = null;
-
-            PostWorkflowStatus(2, "running", "正在用FFmpeg渲染真实预览");
-            using var render = await _bridge.InvokeAsync(
-                "edit.render_preview",
-                new { edit_id = _currentEditId },
-                cancellationToken);
-            var renderStatus = await WaitForTaskAsync(
-                render.RootElement.GetProperty("id").GetString()!,
-                2,
-                cancellationToken);
-            var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
-                ?? throw new InvalidOperationException("预览任务未返回输出文件");
-            var previewUrl = PrepareMediaUrl(previewPath, _currentEditId!);
+            _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
 
             PostWebMessage(new
             {
-                type = "generation-completed",
-                stage = 2,
+                type = "narrative-plan-ready",
+                stage = 1,
                 projectId,
-                editId = _currentEditId,
-                previewUrl,
+                planId = _currentNarrativePlanId,
                 report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
-                edit = JsonSerializer.Deserialize<object>(edit.RootElement.GetRawText()),
+                plan = JsonSerializer.Deserialize<object>(plan.RootElement.GetRawText()),
             });
         }
         catch (OperationCanceledException)
@@ -396,6 +396,248 @@ public partial class MainWindow : Window
             _workflowCancellation.Dispose();
             _workflowCancellation = null;
         }
+    }
+
+    /// <summary>
+    /// 使用已有转录重新生成叙事方案，不重复扫描或分析素材。
+    /// </summary>
+    /// <param name="message">包含自然语言需求、主题、叙事方式和目标时长的前端消息。</param>
+    /// <returns>新叙事方案生成、取消或失败时结束的任务。</returns>
+    private async Task RegenerateNarrativeAsync(JsonElement message)
+    {
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
+        if (_bridge is null || _currentProjectId is null)
+        {
+            PostWorkflowFailure("当前项目尚未完成素材分析，请重新开始生成");
+            return;
+        }
+        try
+        {
+            var requirement = GetRequiredString(message, "requirement", "请先描述视频创作需求");
+            var targetDurationMs = message.GetProperty("targetDurationMs").GetInt32();
+            if (targetDurationMs <= 0)
+            {
+                throw new InvalidOperationException("目标时长必须大于零");
+            }
+            var theme = GetOptionalString(message, "theme", "未指定");
+            var narrative = GetOptionalString(message, "narrative", "故事叙述");
+            var enrichedRequirement = $"主题：{theme}；叙事方式：{narrative}；用户需求：{requirement}";
+            _workflowCancellation = new CancellationTokenSource();
+            var cancellationToken = _workflowCancellation.Token;
+            PostWorkflowStatus(1, "running", "正在重新调用AI生成叙事方案");
+            using var plan = await _bridge.InvokeAsync(
+                "edit.plan_logical",
+                new
+                {
+                    project_id = _currentProjectId,
+                    requirement = enrichedRequirement,
+                    target_duration_ms = targetDurationMs,
+                    max_passage_duration_ms = 15000,
+                },
+                cancellationToken);
+            _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
+            PostWebMessage(new
+            {
+                type = "narrative-plan-ready",
+                stage = 1,
+                projectId = _currentProjectId,
+                planId = _currentNarrativePlanId,
+                plan = JsonSerializer.Deserialize<object>(plan.RootElement.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消叙事方案生成" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
+            _workflowCancellation?.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 确认当前叙事方案，创建同步时间线并渲染真实预览。
+    /// </summary>
+    /// <param name="message">包含用户确认叙事方案ID的前端消息。</param>
+    /// <returns>剪辑与预览完成、取消或失败时结束的任务。</returns>
+    private async Task ConfirmNarrativePlanAsync(JsonElement message)
+    {
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
+        if (_bridge is null)
+        {
+            PostWorkflowFailure("视频处理服务尚未就绪，请重新启动应用");
+            return;
+        }
+        try
+        {
+            var planId = GetRequiredString(message, "planId", "缺少待确认的叙事方案ID");
+            if (_currentNarrativePlanId is not null && planId != _currentNarrativePlanId)
+            {
+                throw new InvalidOperationException("叙事方案已更新，请确认最新方案");
+            }
+            _workflowCancellation = new CancellationTokenSource();
+            var cancellationToken = _workflowCancellation.Token;
+            PostWorkflowStatus(2, "running", "正在按确认的叙事方案创建时间线");
+            using var edit = await _bridge.InvokeAsync(
+                "edit.create_from_plan",
+                new { plan_id = planId },
+                cancellationToken);
+            _currentEditId = edit.RootElement.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException("剪辑创建未返回ID");
+            _preparedJianyingEditId = null;
+            _preparedJianyingPackage = null;
+            _preparedJianyingProjectName = null;
+
+            PostWorkflowStatus(2, "running", "正在用FFmpeg渲染真实预览");
+            using var render = await _bridge.InvokeAsync(
+                "edit.render_preview",
+                new { edit_id = _currentEditId },
+                cancellationToken);
+            var renderStatus = await WaitForTaskAsync(
+                render.RootElement.GetProperty("id").GetString()!,
+                2,
+                cancellationToken);
+            var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
+                ?? throw new InvalidOperationException("预览任务未返回输出文件");
+            var previewUrl = PrepareMediaUrl(previewPath, _currentEditId);
+            PostWebMessage(new
+            {
+                type = "generation-completed",
+                stage = 2,
+                projectId = _currentProjectId,
+                editId = _currentEditId,
+                previewUrl,
+                edit = JsonSerializer.Deserialize<object>(edit.RootElement.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消剪辑创建" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
+            _currentTaskId = null;
+            _workflowCancellation?.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 读取脱敏桌面模型设置并发送到Web界面。
+    /// </summary>
+    /// <returns>设置读取和消息发送完成时结束的任务。</returns>
+    private async Task LoadModelSettingsAsync()
+    {
+        if (_bridge is null)
+        {
+            return;
+        }
+        try
+        {
+            using var settings = await _bridge.InvokeAsync("config.get", new { });
+            PostWebMessage(new
+            {
+                type = "model-settings-loaded",
+                settings = JsonSerializer.Deserialize<object>(settings.RootElement.GetRawText()),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new { type = "model-settings-failed", message = error.Message });
+        }
+    }
+
+    /// <summary>
+    /// 保存前端模型设置并把脱敏后的最新状态返回界面。
+    /// </summary>
+    /// <param name="message">包含模型设置对象的前端消息。</param>
+    /// <returns>配置保存和消息发送完成时结束的任务。</returns>
+    private async Task SaveModelSettingsAsync(JsonElement message)
+    {
+        if (_bridge is null)
+        {
+            PostWebMessage(new { type = "model-settings-failed", message = "视频处理服务尚未就绪" });
+            return;
+        }
+        try
+        {
+            var settingsPayload = GetSettingsPayload(message);
+            using var settings = await _bridge.InvokeAsync(
+                "config.update",
+                new { settings = settingsPayload });
+            PostWebMessage(new
+            {
+                type = "model-settings-saved",
+                message = "模型设置已保存并立即生效",
+                settings = JsonSerializer.Deserialize<object>(settings.RootElement.GetRawText()),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new { type = "model-settings-failed", message = error.Message });
+        }
+    }
+
+    /// <summary>
+    /// 使用前端尚未保存的参数执行文本模型连接测试。
+    /// </summary>
+    /// <param name="message">包含模型设置草稿的前端消息。</param>
+    /// <returns>连接测试和消息发送完成时结束的任务。</returns>
+    private async Task TestModelSettingsAsync(JsonElement message)
+    {
+        if (_bridge is null)
+        {
+            PostWebMessage(new { type = "model-settings-failed", message = "视频处理服务尚未就绪" });
+            return;
+        }
+        try
+        {
+            var settingsPayload = GetSettingsPayload(message);
+            using var result = await _bridge.InvokeAsync(
+                "config.test_model",
+                new { settings = settingsPayload });
+            PostWebMessage(new
+            {
+                type = "model-settings-tested",
+                result = JsonSerializer.Deserialize<object>(result.RootElement.GetRawText()),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new { type = "model-settings-failed", message = error.Message });
+        }
+    }
+
+    /// <summary>
+    /// 从前端消息提取独立可序列化的模型设置对象。
+    /// </summary>
+    /// <param name="message">包含settings属性的前端JSON消息。</param>
+    /// <returns>可安全传给Python桥接的设置对象。</returns>
+    /// <exception cref="InvalidOperationException">settings缺失或不是对象时抛出。</exception>
+    private static object GetSettingsPayload(JsonElement message)
+    {
+        if (!message.TryGetProperty("settings", out var settings)
+            || settings.ValueKind != JsonValueKind.Object)
+        {
+            throw new InvalidOperationException("模型设置必须是JSON对象");
+        }
+        return JsonSerializer.Deserialize<object>(settings.GetRawText())
+            ?? throw new InvalidOperationException("模型设置不能为空");
     }
 
     /// <summary>

@@ -2,7 +2,7 @@
 
 该演示版采用 WPF + WebView2：WPF 负责桌面窗口、文件夹授权、Python 服务编排和剪映 UI 自动化，React 前端负责自然语言创作、真实任务进度、预览和片段修订。
 
-当前 P0 已形成单项目真实闭环：选择素材、扫描和普通话转录、完整句与逻辑叙事粗剪、FFmpeg 真实预览、片段删除/移动/裁剪、字幕同步修订，以及经用户确认后的剪映 10.7 UI 自动化导入。视频片段和对应原声以独立媒体导入，进入剪映后仍可继续精修。
+当前 P0.1 已形成单项目真实闭环：配置并测试 OpenAI-compatible 文本模型、选择素材、扫描和普通话转录、由 AI 基于完整原文生成叙事方案、用户确认后创建逻辑粗剪、FFmpeg 真实预览、片段删除/移动/裁剪、字幕同步修订，以及经用户确认后的剪映 10.7 UI 自动化导入。视频片段和对应原声以独立媒体导入，进入剪映后仍可继续精修。
 
 ## 目录
 
@@ -26,16 +26,24 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 
 - `choose-materials`：打开 Windows 素材文件夹选择器。
 - `open-material`：重新选择素材目录。
-- `start-generation`：执行扫描、转录、逻辑粗剪和预览渲染。
+- `start-generation`：执行扫描、转录和待确认叙事方案生成。
+- `regenerate-narrative`：复用已分析文案重新生成叙事方案。
+- `confirm-narrative-plan`：确认方案后创建时间线并渲染预览。
 - `cancel-generation`：取消当前可取消的视频处理任务。
 - `revise-edit`：提交删除、移动或裁剪操作，并同步字幕和重新渲染预览。
 - `import-jianying`：生成确定性导入包，经高风险确认后执行剪映 10.7 UI 自动化。
+- `load-model-settings`：读取不包含API Key原文的模型设置。
+- `test-model-settings`：使用尚未保存的参数测试模型连接。
+- `save-model-settings`：保存文本模型、语音识别和AI降级策略。
 
-宿主会返回 `materials-selected`、`workflow-status`、`generation-completed`、`revision-completed`、`jianying-import-completed` 及对应失败或取消消息。剪映导入开始前必须输入当前已打开的目标草稿名称，并在原生警告框确认允许清空该草稿时间线；自动化执行期间不应操作剪映。
+宿主会返回 `materials-selected`、`workflow-status`、`narrative-plan-ready`、`generation-completed`、`revision-completed`、`model-settings-*`、`jianying-import-completed` 及对应失败或取消消息。剪映导入开始前必须输入当前已打开的目标草稿名称，并在原生警告框确认允许清空该草稿时间线；自动化执行期间不应操作剪映。
 
 ## P0 安全边界
 
 - 只处理用户通过文件夹选择器授权的素材与项目输出目录。
+- API Key 当前按 P0.1 决策保存在 `%LOCALAPPDATA%\SuperAgent\config.json`，WebView2 只接收“已配置”状态，不接收Key原文。
+- AI 只能引用服务端提供的完整句候选ID；用户确认前不创建视频时间线。
+- “必须使用AI”开启后，模型缺失或调用失败会停止，不执行规则降级。
 - 剪映 10.7 强制使用“导入包 + UI 自动化”，不直接写入加密草稿。
 - 用户拒绝确认时保留导入包，不操作剪映；再次确认可复用该导入包。
 - 剪映自动化会校验版本、窗口、显示缩放和目标草稿，并记录可恢复任务状态。
