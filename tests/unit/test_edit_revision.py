@@ -167,3 +167,105 @@ def test_edit_revise_rejects_empty_result(tmp_path: Path, monkeypatch) -> None:
             "删除全部",
             [{"operation": "delete", "clip_id": clip["id"]} for clip in _clips(original)],
         )
+
+
+def _add_subtitle_track(edit: dict) -> dict:
+    """为测试剪辑补充与三个视频片段逐一对应的字幕轨。
+
+    参数:
+        edit: 待补充字幕轨的剪辑记录。
+
+    返回:
+        包含字幕轨的剪辑记录副本。
+    """
+    updated = edit.copy()
+    updated["timeline"] = edit["timeline"].copy()
+    updated["timeline"]["tracks"] = [
+        *edit["timeline"]["tracks"],
+        {
+            "id": "subtitle-main",
+            "type": "subtitle",
+            "clips": [
+                {
+                    "id": f"subtitle-{index}",
+                    "text": f"第{index + 1}句",
+                    "timeline_start_ms": index * 3000 + 200,
+                    "duration_ms": 2400,
+                }
+                for index in range(3)
+            ],
+        },
+    ]
+    server._write("edits", updated)
+    return updated
+
+
+def _subtitle_clips(edit: dict) -> list[dict]:
+    """读取剪辑的字幕轨片段。
+
+    参数:
+        edit: 待读取的剪辑记录。
+
+    返回:
+        字幕轨片段列表。
+    """
+    return next(
+        track["clips"] for track in edit["timeline"]["tracks"] if track["type"] == "subtitle"
+    )
+
+
+def test_edit_revise_moves_and_deletes_associated_subtitles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证视频删除和调序时关联字幕同步删除并移动。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _, original, _ = _setup_edit(tmp_path, monkeypatch)
+    original = _add_subtitle_track(original)
+    clip_ids = [clip["id"] for clip in _clips(original)]
+
+    revised = server.edit_revise(
+        original["id"],
+        "删除第二句并把第三句移到开头",
+        [
+            {"operation": "delete", "clip_id": clip_ids[1]},
+            {"operation": "move", "clip_id": clip_ids[2], "before_clip_id": clip_ids[0]},
+        ],
+    )
+
+    assert [clip["text"] for clip in _subtitle_clips(revised)] == ["第3句", "第1句"]
+    assert [clip["timeline_start_ms"] for clip in _subtitle_clips(revised)] == [200, 3200]
+
+
+def test_edit_revise_trims_associated_subtitles(tmp_path: Path, monkeypatch) -> None:
+    """验证视频从中间裁短时字幕按保留范围裁剪并重置时间。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _, original, _ = _setup_edit(tmp_path, monkeypatch)
+    original = _add_subtitle_track(original)
+    first_clip = _clips(original)[0]
+
+    revised = server.edit_revise(
+        original["id"],
+        "裁掉第一句两端",
+        [
+            {
+                "operation": "trim",
+                "clip_id": first_clip["id"],
+                "source_start_ms": first_clip["source_start_ms"] + 1000,
+                "duration_ms": 1200,
+            }
+        ],
+    )
+
+    subtitles = _subtitle_clips(revised)
+    assert subtitles[0]["text"] == "第1句"
+    assert subtitles[0]["timeline_start_ms"] == 0
+    assert subtitles[0]["duration_ms"] == 1200
+    assert subtitles[1]["timeline_start_ms"] == 1400

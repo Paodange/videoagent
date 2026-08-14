@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import {
+  ArrowDown,
   ArrowRight,
+  ArrowUp,
   Check,
   Clock,
   ClosedCaptioning,
@@ -14,6 +16,7 @@ import {
   ShieldCheck,
   Sparkle,
   SpeakerHigh,
+  Trash,
   User,
   VideoCamera,
   WarningCircle,
@@ -40,6 +43,15 @@ function postHostMessage(type, payload = {}) {
  */
 function formatSeconds(milliseconds) {
   return `${(milliseconds / 1000).toFixed(1)}秒`;
+}
+
+/**
+ * 从Windows或POSIX路径中提取展示用文件名。
+ * @param {string | null | undefined} path 素材源路径。
+ * @returns {string} 不含目录的文件名。
+ */
+function fileName(path) {
+  return path?.split(/[\\/]/).pop() || "未知素材";
 }
 
 /**
@@ -201,6 +213,52 @@ function EvidenceDialog({ edit, onClose }) {
 }
 
 /**
+ * 渲染单个可编辑视频片段。
+ * @param {{clip: Record<string, unknown>, index: number, count: number, busy: boolean, onMove: (index: number, direction: number) => void, onDelete: (clipId: string) => void, onTrim: (clip: Record<string, unknown>, sourceStartMs: number, durationMs: number) => void}} props 片段、位置、忙碌状态和修订回调。
+ * @returns {JSX.Element} 片段编辑行。
+ */
+function ClipRow({ clip, index, count, busy, onMove, onDelete, onTrim }) {
+  const [sourceStart, setSourceStart] = useState((clip.source_start_ms / 1000).toFixed(1));
+  const [clipDuration, setClipDuration] = useState((clip.duration_ms / 1000).toFixed(1));
+  useEffect(() => {
+    setSourceStart((clip.source_start_ms / 1000).toFixed(1));
+    setClipDuration((clip.duration_ms / 1000).toFixed(1));
+  }, [clip.source_start_ms, clip.duration_ms]);
+
+  /** 提交当前输入的片段入点与时长。 */
+  const applyTrim = () => {
+    const sourceStartMs = Math.round(Number.parseFloat(sourceStart) * 1000);
+    const durationMs = Math.round(Number.parseFloat(clipDuration) * 1000);
+    if (Number.isFinite(sourceStartMs) && Number.isFinite(durationMs) && sourceStartMs >= 0 && durationMs > 0) {
+      onTrim(clip, sourceStartMs, durationMs);
+    }
+  };
+
+  return <article className="clip-row"><div className="clip-index">{index + 1}</div><div className="clip-source"><strong>{fileName(clip.source)}</strong><span>成片 {formatSeconds(clip.timeline_start_ms)}–{formatSeconds(clip.timeline_start_ms + clip.duration_ms)}</span></div><label>素材入点<input type="number" min="0" step="0.1" value={sourceStart} disabled={busy} onChange={(event) => setSourceStart(event.target.value)} /><span>秒</span></label><label>片段时长<input type="number" min="0.2" step="0.1" value={clipDuration} disabled={busy} onChange={(event) => setClipDuration(event.target.value)} /><span>秒</span></label><button className="clip-apply" disabled={busy} onClick={applyTrim}>应用裁剪</button><div className="clip-actions"><button title="上移" aria-label={`上移片段${index + 1}`} disabled={busy || index === 0} onClick={() => onMove(index, -1)}><ArrowUp /></button><button title="下移" aria-label={`下移片段${index + 1}`} disabled={busy || index === count - 1} onClick={() => onMove(index, 1)}><ArrowDown /></button><button className="danger" title="删除" aria-label={`删除片段${index + 1}`} disabled={busy || count === 1} onClick={() => onDelete(clip.id)}><Trash /></button></div></article>;
+}
+
+/**
+ * 渲染真实时间线的片段删除、移动和裁剪面板。
+ * @param {{edit: Record<string, unknown> | null, busy: boolean, onRevise: (reason: string, operation: Record<string, unknown>) => void}} props 当前剪辑、忙碌状态和修订回调。
+ * @returns {JSX.Element | null} 有剪辑时显示的片段编辑器。
+ */
+function ClipEditor({ edit, busy, onRevise }) {
+  const clips = getVideoClips(edit);
+  if (!clips.length) return null;
+  /** 调整指定片段的前后顺序。 */
+  const moveClip = (index, direction) => {
+    const clip = clips[index];
+    const beforeClipId = direction < 0 ? clips[index - 1].id : clips[index + 2]?.id ?? null;
+    onRevise(`把第${index + 1}段${direction < 0 ? "上移" : "下移"}`, { operation: "move", clip_id: clip.id, before_clip_id: beforeClipId });
+  };
+  /** 删除指定片段。 */
+  const deleteClip = (clipId) => onRevise("删除不需要的片段", { operation: "delete", clip_id: clipId });
+  /** 调整指定片段的素材入点和时长。 */
+  const trimClip = (clip, sourceStartMs, durationMs) => onRevise("按用户设置裁剪片段", { operation: "trim", clip_id: clip.id, source_start_ms: sourceStartMs, duration_ms: durationMs });
+  return <section className="clip-editor"><div className="clip-editor-heading"><div><h3>片段编辑</h3><p>每次修订都会同步字幕并重新生成真实预览。</p></div><span>{clips.length} 个片段</span></div><div className="clip-list">{clips.map((clip, index) => <ClipRow key={clip.id} clip={clip} index={index} count={clips.length} busy={busy} onMove={moveClip} onDelete={deleteClip} onTrim={trimClip} />)}</div></section>;
+}
+
+/**
  * 渲染SuperAgent单项目真实创作主界面。
  * @returns {JSX.Element} 视频创作桌面主界面。
  */
@@ -239,6 +297,8 @@ export function App() {
         setGenerating(true); setStage(data.stage); setWorkflowMessage(data.message); setError("");
       } else if (data.type === "generation-completed") {
         setGenerating(false); setStage(2); setWorkflowMessage("真实预览已生成"); setReport(data.report); setEdit(data.edit); setPreviewUrl(data.previewUrl); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
+      } else if (data.type === "revision-completed") {
+        setGenerating(false); setStage(2); setWorkflowMessage("片段修订完成，预览已更新"); setEdit(data.edit); setPreviewUrl(data.previewUrl); setError("");
       } else if (data.type === "workflow-failed" || data.type === "bridge-unavailable") {
         setGenerating(false); setError(data.message); setWorkflowMessage("");
       } else if (data.type === "workflow-cancelled") {
@@ -275,5 +335,12 @@ export function App() {
     setPrompt(`${base.replace(/[。；\s]+$/, "")}。优先选择表达完整且前后连贯的句子，删除重复观点，保留视频原声并自动生成同步字幕。`);
   };
 
-  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={setActiveNav} /><main className="workspace"><header className="hero"><h1>用自然语言，创作专业视频</h1><p>选择本地素材并描述主题，SuperAgent 将真实执行转录、逻辑粗剪、预览和剪映导入。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={500} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能补全约束</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} /><ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={duration} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div></section><div className="primary-zone"><button className={generating ? "primary cancel" : "primary"} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}</div>;
+  /** 提交单个受控片段修订操作。 */
+  const handleRevise = (reason, operation) => {
+    if (!edit || generating) return;
+    setGenerating(true); setError(""); setWorkflowMessage("正在修订片段并同步字幕");
+    postHostMessage("revise-edit", { editId: edit.id, reason, operations: [operation] });
+  };
+
+  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={setActiveNav} /><main className="workspace"><header className="hero"><h1>用自然语言，创作专业视频</h1><p>选择本地素材并描述主题，SuperAgent 将真实执行转录、逻辑粗剪、预览和剪映导入。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={500} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能补全约束</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} /><ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={duration} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div><ClipEditor edit={edit} busy={generating} onRevise={handleRevise} /></section><div className="primary-zone"><button className={generating ? "primary cancel" : "primary"} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}</div>;
 }

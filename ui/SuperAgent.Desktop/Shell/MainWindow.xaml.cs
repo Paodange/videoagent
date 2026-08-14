@@ -113,9 +113,93 @@ public partial class MainWindow : Window
             case "cancel-generation":
                 await CancelGenerationAsync();
                 break;
+            case "revise-edit":
+                await ReviseEditAsync(message.RootElement);
+                break;
             case "import-jianying":
                 ShowJianyingImportConfirmation(message.RootElement);
                 break;
+        }
+    }
+
+    /// <summary>
+    /// 应用前端提交的单次受控剪辑修订，并重新渲染真实预览。
+    /// </summary>
+    /// <param name="message">包含剪辑ID、修订原因和结构化操作列表的前端消息。</param>
+    /// <returns>修订与预览完成、取消或失败时结束的任务。</returns>
+    private async Task ReviseEditAsync(JsonElement message)
+    {
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
+        if (_bridge is null)
+        {
+            PostWorkflowFailure("视频处理服务尚未就绪，请重新启动应用");
+            return;
+        }
+
+        try
+        {
+            var editId = GetRequiredString(message, "editId", "缺少待修订的剪辑ID");
+            var reason = GetRequiredString(message, "reason", "请说明本次片段修订原因");
+            if (!message.TryGetProperty("operations", out var operations)
+                || operations.ValueKind != JsonValueKind.Array
+                || operations.GetArrayLength() == 0)
+            {
+                throw new InvalidOperationException("片段修订操作不能为空");
+            }
+
+            _workflowCancellation = new CancellationTokenSource();
+            var cancellationToken = _workflowCancellation.Token;
+            PostWorkflowStatus(2, "running", "正在应用片段修订并同步字幕");
+            using var revised = await _bridge.InvokeAsync(
+                "edit.revise",
+                new
+                {
+                    edit_id = editId,
+                    reason,
+                    operations = JsonSerializer.Deserialize<object>(operations.GetRawText()),
+                },
+                cancellationToken);
+            _currentEditId = revised.RootElement.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException("修订任务未返回剪辑ID");
+
+            PostWorkflowStatus(2, "running", "正在重新渲染修订后的真实预览");
+            using var render = await _bridge.InvokeAsync(
+                "edit.render_preview",
+                new { edit_id = _currentEditId },
+                cancellationToken);
+            var renderStatus = await WaitForTaskAsync(
+                render.RootElement.GetProperty("id").GetString()!,
+                2,
+                cancellationToken);
+            var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
+                ?? throw new InvalidOperationException("预览任务未返回输出文件");
+            var previewUrl = PrepareMediaUrl(previewPath, _currentEditId);
+
+            PostWebMessage(new
+            {
+                type = "revision-completed",
+                stage = 2,
+                editId = _currentEditId,
+                previewUrl,
+                edit = JsonSerializer.Deserialize<object>(revised.RootElement.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消片段修订" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
+            _currentTaskId = null;
+            _workflowCancellation?.Dispose();
+            _workflowCancellation = null;
         }
     }
 
