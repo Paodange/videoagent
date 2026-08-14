@@ -152,6 +152,23 @@ class OpenAICompatibleModelGateway:
         )
         return _validate_narrative_plan(result, candidate_ids)
 
+    def test_connection(self) -> str:
+        """发送最小结构化请求以验证模型地址、凭据和模型名称。
+
+        返回:
+            连接成功后的用户可读说明。
+
+        异常:
+            ModelGatewayError: HTTP 调用失败或模型未按最小协议响应时抛出。
+        """
+        result = self._request_json(
+            "你是连接测试助手。仅返回 JSON 对象 {\"ok\":true}。",
+            {"task": "connection_test"},
+        )
+        if result != {"ok": True}:
+            raise ModelGatewayError("模型连接成功，但响应不符合结构化输出协议")
+        return "连接成功，模型支持结构化叙事规划。"
+
     def _request_json(self, system_content: str, user_content: dict) -> dict:
         """执行通用结构化 Chat Completions 请求。
 

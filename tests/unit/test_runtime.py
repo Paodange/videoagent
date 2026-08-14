@@ -113,7 +113,14 @@ def test_desktop_config_roundtrip_and_environment(tmp_path: Path, monkeypatch) -
         "VIDEO_AGENT_DATA_DIR",
         "VIDEO_AGENT_CONFIG",
         "VIDEO_AGENT_TRIAL_CONFIG",
+        "VIDEO_AGENT_MODEL_BASE_URL",
+        "VIDEO_AGENT_MODEL_API_KEY",
+        "VIDEO_AGENT_MODEL",
+        "VIDEO_AGENT_VISION_BASE_URL",
+        "VIDEO_AGENT_VISION_API_KEY",
+        "VIDEO_AGENT_VISION_MODEL",
         "VIDEO_AGENT_WHISPER_MODEL",
+        "VIDEO_AGENT_REQUIRE_AI_NARRATIVE",
     )
     previous = {name: os.environ.get(name) for name in names}
     try:

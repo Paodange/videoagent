@@ -50,12 +50,76 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert health["protocol_version"] == 1
     assert "edit.create_logical" in health["methods"]
     assert "project.find_by_materials" in health["methods"]
+    assert "config.update" in health["methods"]
     assert project == {
         "operation": "project_create",
         "name": "演示",
         "materials_dir": "materials",
         "output_dir": "output",
     }
+
+
+def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
+    """验证桌面协议映射模型设置读取、保存和连接测试。
+
+    参数:
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    calls = []
+
+    def get_settings() -> dict:
+        """返回模拟的未配置模型状态。"""
+        return {"model_ready": False}
+
+    def update_settings(settings: dict) -> dict:
+        """记录模拟的模型设置保存请求。
+
+        参数:
+            settings: 待保存的模型设置。
+
+        返回:
+            模拟的已就绪模型状态。
+        """
+        calls.append(("update", settings))
+        return {"model_ready": True}
+
+    def test_settings(settings: dict) -> dict:
+        """记录模拟的模型连接测试请求。
+
+        参数:
+            settings: 待测试的模型设置。
+
+        返回:
+            模拟的连接成功状态。
+        """
+        calls.append(("test", settings))
+        return {"connected": True}
+
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.get_desktop_model_settings",
+        get_settings,
+    )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.update_desktop_model_settings",
+        update_settings,
+    )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.test_desktop_model_settings",
+        test_settings,
+    )
+    bridge = DesktopBridge(_backend())
+
+    assert bridge.dispatch("config.get", {}) == {"model_ready": False}
+    assert bridge.dispatch("config.update", {"settings": {"mode": "cloud_model"}}) == {
+        "model_ready": True
+    }
+    assert bridge.dispatch(
+        "config.test_model", {"settings": {"mode": "cloud_model"}}
+    ) == {"connected": True}
+    assert calls == [
+        ("update", {"mode": "cloud_model"}),
+        ("test", {"mode": "cloud_model"}),
+    ]
 
 
 def test_find_project_by_materials_reuses_latest_authorized_project(tmp_path) -> None:

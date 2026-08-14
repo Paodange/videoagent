@@ -1,0 +1,196 @@
+from pathlib import Path
+
+import pytest
+
+from video_agent.desktop_settings import (
+    get_desktop_model_settings,
+    test_desktop_model_settings as check_desktop_model_settings,
+    update_desktop_model_settings,
+)
+from video_agent.runtime import DesktopConfig, load_desktop_config, save_desktop_config
+
+
+def _keep_environment(config: DesktopConfig) -> DesktopConfig:
+    """在配置测试中跳过对进程全局环境变量的修改。
+
+    参数:
+        config: 刚保存的桌面配置。
+
+    返回:
+        未修改的桌面配置。
+    """
+    return config
+
+
+def _write_offline_config(tmp_path: Path, monkeypatch) -> None:
+    """在临时用户目录写入离线桌面配置。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    save_desktop_config(
+        DesktopConfig(
+            materials_dir=tmp_path / "materials",
+            output_dir=tmp_path / "output",
+        )
+    )
+
+
+def test_update_model_settings_saves_key_but_returns_redacted_state(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证模型设置保存明文Key但桌面协议只返回配置状态。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+
+    public = update_desktop_model_settings(
+        {
+            "mode": "cloud_model",
+            "provider": "bailian",
+            "base_url": "https://example.com/v1",
+            "model": "qwen-plus",
+            "api_key": "secret-key",
+            "whisper_model": "small",
+            "require_ai_narrative": True,
+        }
+    )
+
+    saved = load_desktop_config()
+    assert saved is not None
+    assert saved.model_api_key == "secret-key"
+    assert saved.require_ai_narrative is True
+    assert public["api_key_configured"] is True
+    assert "api_key" not in public
+    assert get_desktop_model_settings() == public
+
+
+def test_update_model_settings_preserves_existing_key_when_input_is_blank(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证设置页不重复填写Key时保留已有凭据。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+    first = {
+        "mode": "cloud_model",
+        "provider": "custom",
+        "base_url": "https://example.com/v1",
+        "model": "model-a",
+        "api_key": "saved-key",
+        "whisper_model": "",
+        "require_ai_narrative": False,
+    }
+    update_desktop_model_settings(first)
+
+    update_desktop_model_settings({**first, "model": "model-b", "api_key": ""})
+
+    saved = load_desktop_config()
+    assert saved is not None
+    assert saved.model == "model-b"
+    assert saved.model_api_key == "saved-key"
+
+
+def test_model_connection_uses_unsaved_settings_and_existing_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证连接测试使用界面草稿及配置中已有的API Key。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+    update_desktop_model_settings(
+        {
+            "mode": "cloud_model",
+            "provider": "custom",
+            "base_url": "https://saved.example/v1",
+            "model": "saved-model",
+            "api_key": "saved-key",
+            "whisper_model": "",
+            "require_ai_narrative": False,
+        }
+    )
+    captured = {}
+
+    def fake_test(gateway) -> str:
+        """记录连接测试使用的网关配置。
+
+        参数:
+            gateway: 待测试的模型网关。
+
+        返回:
+            模拟连接成功说明。
+        """
+        captured["config"] = gateway._config
+        return "测试成功"
+
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.OpenAICompatibleModelGateway.test_connection",
+        fake_test,
+    )
+
+    result = check_desktop_model_settings(
+        {
+            "mode": "cloud_model",
+            "base_url": "https://draft.example/v1",
+            "model": "draft-model",
+            "api_key": "",
+        }
+    )
+
+    assert result == {"connected": True, "model": "draft-model", "message": "测试成功"}
+    assert captured["config"].api_key == "saved-key"
+    assert captured["config"].base_url == "https://draft.example/v1"
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"mode": "cloud_model", "provider": "custom", "base_url": "", "model": "m"},
+        {
+            "mode": "local_model",
+            "provider": "custom",
+            "base_url": "file:///model",
+            "model": "m",
+        },
+    ],
+)
+def test_update_model_settings_rejects_invalid_connection(
+    tmp_path: Path, monkeypatch, settings: dict
+) -> None:
+    """验证不完整或非HTTP模型连接不会写入配置。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+        settings: 待提交的非法模型设置。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+
+    with pytest.raises(ValueError):
+        update_desktop_model_settings(
+            {
+                **settings,
+                "whisper_model": "",
+                "require_ai_narrative": False,
+            }
+        )

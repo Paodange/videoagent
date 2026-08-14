@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+from typing import Any
+from urllib.parse import urlsplit
+
+from video_agent.models.gateway import ModelGatewayConfig, OpenAICompatibleModelGateway
+from video_agent.runtime import (
+    DesktopConfig,
+    app_data_dir,
+    apply_desktop_environment,
+    load_desktop_config,
+    save_desktop_config,
+)
+
+
+_MODES = {"offline", "local_model", "cloud_model"}
+_PROVIDERS = {"none", "bailian", "mimo", "custom"}
+
+
+def get_desktop_model_settings() -> dict[str, Any]:
+    """读取可展示的桌面模型设置，并始终隐藏API Key原文。
+
+    返回:
+        包含模型、语音识别、AI强制策略和脱敏凭据状态的设置。
+    """
+    config = load_desktop_config() or _default_config()
+    return _public_settings(config)
+
+
+def update_desktop_model_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """校验并保存桌面模型设置，同时刷新当前桥接进程环境。
+
+    参数:
+        settings: 前端提交的模式、供应商、模型连接和AI策略字段。
+
+    返回:
+        保存后的脱敏桌面模型设置。
+
+    异常:
+        ValueError: 设置字段、模式、URL或必填模型参数不合法时抛出。
+        OSError: 配置文件无法保存时抛出。
+    """
+    allowed = {
+        "mode",
+        "provider",
+        "base_url",
+        "model",
+        "api_key",
+        "clear_api_key",
+        "whisper_model",
+        "require_ai_narrative",
+    }
+    unknown = set(settings) - allowed
+    if unknown:
+        raise ValueError(f"包含未知模型设置字段: {', '.join(sorted(unknown))}")
+    current = load_desktop_config() or _default_config()
+    mode = _required_choice(settings, "mode", _MODES)
+    provider = _required_choice(settings, "provider", _PROVIDERS)
+    base_url = _optional_text(settings.get("base_url"))
+    model = _optional_text(settings.get("model"))
+    if mode != "offline":
+        _validate_connection_fields(base_url, model)
+    api_key = current.model_api_key
+    if settings.get("clear_api_key") is True:
+        api_key = None
+    elif _optional_text(settings.get("api_key")):
+        api_key = _optional_text(settings.get("api_key"))
+    if mode == "cloud_model" and not api_key:
+        raise ValueError("云模型模式必须配置API Key")
+    whisper_model = _optional_text(settings.get("whisper_model"))
+    require_ai = settings.get("require_ai_narrative", False)
+    if not isinstance(require_ai, bool):
+        raise ValueError("require_ai_narrative 必须是布尔值")
+    updated = current.model_copy(
+        update={
+            "mode": mode,
+            "provider": provider,
+            "model_base_url": base_url,
+            "model_api_key": api_key,
+            "model": model,
+            "whisper_model": whisper_model,
+            "require_ai_narrative": require_ai,
+        }
+    )
+    save_desktop_config(updated)
+    apply_desktop_environment(updated)
+    return _public_settings(updated)
+
+
+def test_desktop_model_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    """使用尚未保存的界面输入测试OpenAI-compatible文本模型连接。
+
+    参数:
+        settings: 包含模型地址、名称和可选API Key的设置草稿。
+
+    返回:
+        模型连接成功状态、模型名称和用户可读说明。
+
+    异常:
+        ValueError: 模式、地址、模型名或凭据不完整时抛出。
+        ModelGatewayError: 模型HTTP调用或结构化响应校验失败时抛出。
+    """
+    current = load_desktop_config() or _default_config()
+    mode = settings.get("mode")
+    if mode not in {"local_model", "cloud_model"}:
+        raise ValueError("请先选择本地模型或云模型模式")
+    base_url = _optional_text(settings.get("base_url")) or current.model_base_url
+    model = _optional_text(settings.get("model")) or current.model
+    _validate_connection_fields(base_url, model)
+    api_key = _optional_text(settings.get("api_key")) or current.model_api_key
+    if mode == "cloud_model" and not api_key:
+        raise ValueError("云模型连接测试需要API Key")
+    gateway = OpenAICompatibleModelGateway(
+        ModelGatewayConfig(base_url=base_url, model=model, api_key=api_key)
+    )
+    return {
+        "connected": True,
+        "model": model,
+        "message": gateway.test_connection(),
+    }
+
+
+def _default_config() -> DesktopConfig:
+    """创建尚未完成首次设置时可编辑的安全默认桌面配置。
+
+    返回:
+        使用用户应用数据目录作为素材与输出根目录的离线配置。
+    """
+    root = app_data_dir()
+    return DesktopConfig(
+        materials_dir=root / "materials",
+        output_dir=root / "output",
+    )
+
+
+def _public_settings(config: DesktopConfig) -> dict[str, Any]:
+    """把桌面配置转换为不会泄露API Key的前端设置。
+
+    参数:
+        config: 已校验的桌面配置。
+
+    返回:
+        可安全发送到WebView2的设置字典。
+    """
+    configured = bool(config.model_base_url and config.model)
+    return {
+        "mode": config.mode,
+        "provider": config.provider,
+        "base_url": config.model_base_url or "",
+        "model": config.model or "",
+        "api_key_configured": bool(config.model_api_key),
+        "whisper_model": config.whisper_model or "",
+        "require_ai_narrative": config.require_ai_narrative,
+        "model_ready": config.mode != "offline" and configured,
+    }
+
+
+def _required_choice(settings: dict[str, Any], name: str, choices: set[str]) -> str:
+    """读取并校验枚举型设置字段。
+
+    参数:
+        settings: 前端设置字典。
+        name: 待读取的字段名。
+        choices: 允许的字段值集合。
+
+    返回:
+        通过校验的字符串值。
+
+    异常:
+        ValueError: 字段不在允许集合内时抛出。
+    """
+    value = settings.get(name)
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"{name} 必须是: {', '.join(sorted(choices))}")
+    return value
+
+
+def _optional_text(value: Any) -> str | None:
+    """规范化可选文本设置。
+
+    参数:
+        value: 任意前端字段值。
+
+    返回:
+        去除首尾空白的非空字符串；空值返回None。
+
+    异常:
+        ValueError: 字段不是字符串或空值时抛出。
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("模型设置文本字段必须是字符串")
+    return value.strip() or None
+
+
+def _validate_connection_fields(base_url: str | None, model: str | None) -> None:
+    """校验模型地址和模型名称满足OpenAI-compatible连接要求。
+
+    参数:
+        base_url: 模型服务基础URL。
+        model: 模型名称。
+
+    异常:
+        ValueError: 地址、模型名为空或URL包含凭据时抛出。
+    """
+    if not base_url or not model:
+        raise ValueError("模型地址和模型名称不能为空")
+    parsed = urlsplit(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("模型地址必须是有效的HTTP或HTTPS URL")
+    if parsed.username or parsed.password:
+        raise ValueError("模型地址不能内嵌用户名或密码")

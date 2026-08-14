@@ -11,6 +11,11 @@ from typing import Any, TextIO
 
 from video_agent.mcp import server
 from video_agent.adapters.jianying import run_jianying_import_task
+from video_agent.desktop_settings import (
+    get_desktop_model_settings,
+    test_desktop_model_settings,
+    update_desktop_model_settings,
+)
 from video_agent.runtime import apply_desktop_environment
 
 
@@ -53,6 +58,9 @@ class DesktopBridge:
             sorted(
                 (
                     "health",
+                    "config.get",
+                    "config.test_model",
+                    "config.update",
                     "project.find_by_materials",
                     "jianying.import.start",
                     "jianying.import.status",
@@ -78,6 +86,19 @@ class DesktopBridge:
             if params:
                 raise ValueError("health 不接受业务参数")
             return {"protocol_version": 1, "methods": list(self.methods)}
+        if method == "config.get":
+            if params:
+                raise ValueError("config.get 不接受业务参数")
+            return get_desktop_model_settings()
+        if method in {"config.update", "config.test_model"}:
+            settings = params.get("settings")
+            if not isinstance(settings, dict):
+                raise ValueError("settings 必须是JSON对象")
+            return (
+                update_desktop_model_settings(settings)
+                if method == "config.update"
+                else test_desktop_model_settings(settings)
+            )
         if method == "project.find_by_materials":
             materials_dir = params.get("materials_dir")
             if not isinstance(materials_dir, str) or not materials_dir.strip():

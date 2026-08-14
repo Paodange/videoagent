@@ -27,6 +27,7 @@ class DesktopConfig(BaseModel):
     vision_model: str | None = None
     allow_remote_visual_analysis: bool = False
     whisper_model: str | None = None
+    require_ai_narrative: bool = False
     configured: bool = True
 
 
@@ -156,10 +157,15 @@ def apply_desktop_environment(config: DesktopConfig | None = None) -> DesktopCon
         "VIDEO_AGENT_VISION_API_KEY": loaded.vision_api_key,
         "VIDEO_AGENT_VISION_MODEL": loaded.vision_model,
         "VIDEO_AGENT_WHISPER_MODEL": loaded.whisper_model,
+        "VIDEO_AGENT_REQUIRE_AI_NARRATIVE": (
+            "1" if loaded.require_ai_narrative else None
+        ),
     }
     for name, value in values.items():
         if value:
-            os.environ.setdefault(name, value)
+            os.environ[name] = value
+        else:
+            os.environ.pop(name, None)
     return loaded
 
 

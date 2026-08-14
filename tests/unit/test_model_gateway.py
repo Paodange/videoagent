@@ -167,6 +167,23 @@ def test_model_gateway_config_reads_environment(monkeypatch) -> None:
     assert config == ModelGatewayConfig("http://localhost:1234/v1", "model", "key")
 
 
+def test_gateway_tests_structured_connection(model_server) -> None:
+    """验证模型连接测试要求服务支持结构化JSON响应。
+
+    参数:
+        model_server: 本地假模型服务基础 URL。
+    """
+    _ModelHandler.response_content = '{"ok":true}'
+    gateway = OpenAICompatibleModelGateway(
+        ModelGatewayConfig(model_server, "fake-model", "secret")
+    )
+
+    message = gateway.test_connection()
+
+    assert message == "连接成功，模型支持结构化叙事规划。"
+    assert _ModelHandler.received["response_format"] == {"type": "json_object"}
+
+
 def test_gateway_plans_narrative_with_existing_passage_ids(model_server) -> None:
     """验证叙事规划只能为既有候选分配合法槽位。
 
