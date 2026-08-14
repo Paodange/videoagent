@@ -65,11 +65,24 @@ cli = EXE(
     upx=True,
     console=True,
 )
+bridge = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="SuperAgent-Bridge",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    console=True,
+)
 
 COLLECT(
     setup,
     mcp,
     cli,
+    bridge,
     a.binaries,
     a.datas,
     strip=False,

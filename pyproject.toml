@@ -19,6 +19,7 @@ video-agent = "video_agent.cli:main"
 video-agent-mcp = "video_agent.mcp.server:main"
 superagent-setup = "video_agent.setup_wizard:main"
 superagent-demo = "video_agent.demo_cli:main"
+video-agent-desktop-bridge = "video_agent.desktop_bridge:main"
 
 [project.optional-dependencies]
 analysis = [

@@ -17,6 +17,11 @@ def main() -> None:
 
         cli_main()
         return
+    if executable == "superagent-bridge":
+        from video_agent.desktop_bridge import main as bridge_main
+
+        bridge_main()
+        return
     from video_agent.setup_wizard import main as setup_main
 
     setup_main()
