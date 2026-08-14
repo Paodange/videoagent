@@ -150,6 +150,47 @@ def test_desktop_model_settings(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def complete_desktop_requirements(
+    requirement: str,
+    theme: str,
+    target_duration_ms: int,
+    narrative: str,
+) -> dict[str, Any]:
+    """使用当前已保存模型补全桌面端创作需求。
+
+    参数:
+        requirement: 用户当前输入的自然语言需求。
+        theme: 当前主题。
+        target_duration_ms: 当前目标时长，单位毫秒。
+        narrative: 当前叙事方式。
+
+    返回:
+        模型生成并通过严格校验的结构化创作需求。
+
+    异常:
+        ValueError: 输入为空、时长非法或文本模型尚未配置时抛出。
+        ModelGatewayError: 模型调用或结构化响应校验失败时抛出。
+    """
+    values = [requirement.strip(), theme.strip(), narrative.strip()]
+    if not all(values):
+        raise ValueError("需求、主题和叙事方式不能为空")
+    if target_duration_ms <= 0:
+        raise ValueError("目标时长必须大于零")
+    config = load_desktop_config() or _default_config()
+    if config.mode == "offline" or not config.model_base_url or not config.model:
+        raise ValueError("请先配置并保存可用的文本模型")
+    gateway = OpenAICompatibleModelGateway(
+        ModelGatewayConfig(
+            base_url=config.model_base_url,
+            model=config.model,
+            api_key=config.model_api_key,
+        )
+    )
+    return gateway.complete_requirements(
+        values[0], values[1], target_duration_ms, values[2]
+    )
+
+
 def _default_config() -> DesktopConfig:
     """创建尚未完成首次设置时可编辑的安全默认桌面配置。
 

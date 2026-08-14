@@ -152,6 +152,75 @@ class OpenAICompatibleModelGateway:
         )
         return _validate_narrative_plan(result, candidate_ids)
 
+    def complete_requirements(
+        self,
+        requirement: str,
+        theme: str,
+        target_duration_ms: int,
+        narrative: str,
+    ) -> dict:
+        """使用模型补全用户的视频创作约束。
+
+        参数:
+            requirement: 用户当前输入的自然语言需求。
+            theme: 当前选择或输入的主题。
+            target_duration_ms: 当前目标时长，单位毫秒。
+            narrative: 当前选择或输入的叙事方式。
+
+        返回:
+            严格校验后的需求、主题、时长、叙事方式和约束列表。
+
+        异常:
+            ModelGatewayError: 模型调用失败或结果结构不符合协议时抛出。
+        """
+        result = self._request_json(
+            (
+                "你是视频创作需求整理助手。保持用户原意，只补充可执行约束，不得假设素材中"
+                "存在未提供的内容。仅返回JSON对象，顶层必须恰好包含requirement、theme、"
+                "target_duration_ms、narrative、constraints。constraints是简短字符串数组。"
+            ),
+            {
+                "requirement": requirement,
+                "theme": theme,
+                "target_duration_ms": target_duration_ms,
+                "narrative": narrative,
+            },
+        )
+        return _validate_completed_requirements(result)
+
+    def suggest_creation(
+        self,
+        requirement: str,
+        current: dict[str, Any],
+        transcript_excerpts: list[dict[str, Any]],
+    ) -> dict:
+        """基于可信素材字幕推荐主题、时长和叙事方式。
+
+        参数:
+            requirement: 用户当前的自然语言创作需求。
+            current: 当前主题、目标时长和叙事方式。
+            transcript_excerpts: 服务端提供的可信字幕摘录及其时长。
+
+        返回:
+            严格校验后的主题建议、目标时长、叙事方式建议和理由。
+
+        异常:
+            ModelGatewayError: 模型调用失败或结果结构不符合协议时抛出。
+        """
+        result = self._request_json(
+            (
+                "你是口播素材创作顾问。只能依据用户需求和给出的真实字幕摘录推荐，不得编造"
+                "素材内容。仅返回JSON对象，顶层必须恰好包含themes、target_duration_ms、"
+                "narratives、reason。themes和narratives分别返回1到5个简短字符串。"
+            ),
+            {
+                "requirement": requirement,
+                "current": current,
+                "transcript_excerpts": transcript_excerpts,
+            },
+        )
+        return _validate_creation_suggestion(result)
+
     def test_connection(self) -> str:
         """发送最小结构化请求以验证模型地址、凭据和模型名称。
 
@@ -332,3 +401,84 @@ def _validate_narrative_plan(result: Any, candidate_ids: list[str]) -> dict:
     ):
         raise ModelGatewayError("补拍建议必须是非空字符串数组")
     return result
+
+
+def _validate_completed_requirements(result: Any) -> dict:
+    """校验模型补全后的结构化创作需求。
+
+    参数:
+        result: 已解析的模型JSON对象。
+
+    返回:
+        通过字段、文本和时长校验的创作需求。
+
+    异常:
+        ModelGatewayError: 字段集合、文本、时长或约束不合法时抛出。
+    """
+    expected = {"requirement", "theme", "target_duration_ms", "narrative", "constraints"}
+    if not isinstance(result, dict) or set(result) != expected:
+        raise ModelGatewayError("需求补全结果顶层字段不符合协议")
+    for field in ("requirement", "theme", "narrative"):
+        _validate_short_text(result[field], field, maximum=1000 if field == "requirement" else 80)
+    _validate_target_duration(result["target_duration_ms"])
+    constraints = result["constraints"]
+    if not isinstance(constraints, list) or len(constraints) > 12:
+        raise ModelGatewayError("constraints必须是最多12项的数组")
+    for item in constraints:
+        _validate_short_text(item, "constraint", maximum=160)
+    return result
+
+
+def _validate_creation_suggestion(result: Any) -> dict:
+    """校验模型基于素材返回的创作建议。
+
+    参数:
+        result: 已解析的模型JSON对象。
+
+    返回:
+        通过字段、文本和时长校验的创作建议。
+
+    异常:
+        ModelGatewayError: 字段集合、建议数组、时长或理由不合法时抛出。
+    """
+    if not isinstance(result, dict) or set(result) != {
+        "themes", "target_duration_ms", "narratives", "reason"
+    }:
+        raise ModelGatewayError("素材创作建议顶层字段不符合协议")
+    for field in ("themes", "narratives"):
+        values = result[field]
+        if not isinstance(values, list) or not 1 <= len(values) <= 5:
+            raise ModelGatewayError(f"{field}必须包含1到5项建议")
+        for item in values:
+            _validate_short_text(item, field, maximum=80)
+    _validate_target_duration(result["target_duration_ms"])
+    _validate_short_text(result["reason"], "reason", maximum=500)
+    return result
+
+
+def _validate_short_text(value: Any, field: str, maximum: int) -> None:
+    """校验模型返回的非空短文本。
+
+    参数:
+        value: 待校验的模型字段值。
+        field: 用于错误说明的字段名。
+        maximum: 允许的最大字符数。
+
+    异常:
+        ModelGatewayError: 文本为空、类型错误或超过长度限制时抛出。
+    """
+    if not isinstance(value, str) or not value.strip() or len(value) > maximum:
+        raise ModelGatewayError(f"{field}必须是长度不超过{maximum}的非空字符串")
+
+
+def _validate_target_duration(value: Any) -> None:
+    """校验模型返回的目标成片时长。
+
+    参数:
+        value: 待校验的毫秒时长。
+
+    异常:
+        ModelGatewayError: 时长不是5秒到10分钟内的整数时抛出。
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or not 5000 <= value <= 600000:
+        raise ModelGatewayError("target_duration_ms必须是5000到600000之间的整数")

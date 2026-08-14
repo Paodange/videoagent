@@ -875,12 +875,55 @@ def _new_task(task_type: str, project_id: str, edit_id: str | None = None) -> di
         "edit_id": edit_id,
         "status": "queued",
         "progress": 0,
+        "current": 0,
+        "total": 0,
+        "phase": task_type,
         "message": "任务已排队",
         "cancel_requested": False,
         "created_at": _now(),
         "updated_at": _now(),
     }
     return _write("tasks", task)
+
+
+def _update_task_progress(
+    task_id: str,
+    current: int,
+    total: int,
+    phase: str,
+    message: str,
+) -> dict:
+    """持久化后台任务的可展示进度。
+
+    参数:
+        task_id: 待更新的任务ID。
+        current: 当前处理到的素材序号，未开始时为0。
+        total: 本阶段素材总数。
+        phase: 当前处理阶段标识。
+        message: 面向用户的进度说明。
+
+    返回:
+        更新后的任务记录。
+
+    异常:
+        ValueError: 进度范围、阶段或消息不合法时抛出。
+    """
+    if total < 0 or current < 0 or current > total:
+        raise ValueError("任务进度范围不合法")
+    if not phase.strip() or not message.strip():
+        raise ValueError("任务阶段和进度说明不能为空")
+    progress = round(current * 100 / total) if total else 0
+    with _STATE_LOCK:
+        task = _read("tasks", task_id)
+        task.update(
+            progress=progress,
+            current=current,
+            total=total,
+            phase=phase,
+            message=message,
+            updated_at=_now(),
+        )
+        return _write("tasks", task)
 
 
 def _finish_task(
@@ -1107,7 +1150,17 @@ def project_scan_materials(project_id: str) -> dict:
             and path.resolve().is_relative_to(materials_dir)
         )
         materials, failures = [], []
-        for path in paths:
+        _update_task_progress(
+            task["id"], 0, len(paths), "scan", f"已发现 {len(paths)} 个媒体文件"
+        )
+        for position, path in enumerate(paths, start=1):
+            _update_task_progress(
+                task["id"],
+                position,
+                len(paths),
+                "scan",
+                f"正在扫描第 {position}/{len(paths)} 个素材：{path.name}",
+            )
             try:
                 relative_path = path.relative_to(materials_dir).as_posix()
                 material = probe_media(path).model_dump(mode="json")
@@ -1184,6 +1237,9 @@ def project_analyze_materials(
             if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
             and any(stream["type"] == "video" for stream in item["streams"])
         ]
+        _update_task_progress(
+            task["id"], 0, len(videos), "analysis", f"准备分析 {len(videos)} 个视频素材"
+        )
         analyzed = skipped = failed = 0
         failures: list[dict[str, str]] = []
         limitations: set[str] = {"尚无向量或模型语义片段检索"}
@@ -1205,7 +1261,14 @@ def project_analyze_materials(
             _clear_material_analysis(
                 removed_material_id, analysis_dir, delete_analysis=True
             )
-        for material in videos:
+        for position, material in enumerate(videos, start=1):
+            _update_task_progress(
+                task["id"],
+                position,
+                len(videos),
+                "analysis",
+                f"正在分析第 {position}/{len(videos)} 个素材：{Path(material['path']).name}",
+            )
             material_id = material["id"]
             analysis_ids.append(material_id)
             try:
@@ -2403,6 +2466,68 @@ def edit_plan_logical(
         "updated_at": _now(),
     }
     return _write("narrative_plans", record)
+
+
+@mcp.tool()
+def project_suggest_creation(
+    project_id: str,
+    requirement: str,
+    theme: str,
+    target_duration_ms: int,
+    narrative: str,
+) -> dict:
+    """基于项目可信逐句转录生成主题、时长和叙事方式建议。
+
+    参数:
+        project_id: 已完成素材分析的项目ID。
+        requirement: 用户当前的自然语言创作需求。
+        theme: 用户当前选择或输入的主题。
+        target_duration_ms: 用户当前目标时长，单位毫秒。
+        narrative: 用户当前选择或输入的叙事方式。
+
+    返回:
+        模型生成并通过严格校验的创作建议及参考候选数量。
+
+    异常:
+        ValueError: 输入、项目转录或文本模型不可用时抛出。
+        ModelGatewayError: 模型调用或结构化响应校验失败时抛出。
+    """
+    if not theme.strip() or not narrative.strip():
+        raise ValueError("主题和叙事方式不能为空")
+    _, _, _, _, passages = _load_logical_context(
+        project_id, requirement, target_duration_ms, 15000
+    )
+    gateway, denial = _create_model_gateway()
+    if gateway is None:
+        raise ValueError(f"AI素材建议不可用: {denial or '模型网关未配置'}")
+    excerpts: list[dict] = []
+    character_count = 0
+    for passage in deduplicate_passages(passages).passages:
+        if len(excerpts) >= 80 or character_count + len(passage.text) > 12000:
+            break
+        excerpts.append(
+            {
+                "id": passage.id,
+                "text": passage.text,
+                "duration_ms": passage.duration_ms,
+            }
+        )
+        character_count += len(passage.text)
+    if not excerpts:
+        raise ValueError("没有可供AI建议使用的可信字幕摘录")
+    suggestion = gateway.suggest_creation(
+        requirement.strip(),
+        {
+            "theme": theme.strip(),
+            "target_duration_ms": target_duration_ms,
+            "narrative": narrative.strip(),
+        },
+        excerpts,
+    )
+    return {
+        **suggestion,
+        "source_candidate_count": len(excerpts),
+    }
 
 
 @mcp.tool()

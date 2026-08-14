@@ -5,6 +5,7 @@ import pytest
 
 from video_agent.desktop_settings import (
     authorize_desktop_workspace,
+    complete_desktop_requirements,
     get_desktop_model_settings,
     test_desktop_model_settings as check_desktop_model_settings,
     update_desktop_model_settings,
@@ -195,6 +196,69 @@ def test_model_connection_uses_unsaved_settings_and_existing_key(
     assert result == {"connected": True, "model": "draft-model", "message": "测试成功"}
     assert captured["config"].api_key == "saved-key"
     assert captured["config"].base_url == "https://draft.example/v1"
+
+
+def test_complete_requirements_uses_saved_model_configuration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证智能补全使用已保存模型并返回结构化需求。
+
+    参数:
+        tmp_path: pytest提供的临时目录。
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+    update_desktop_model_settings(
+        {
+            "mode": "cloud_model",
+            "provider": "custom",
+            "base_url": "https://saved.example/v1",
+            "model": "saved-model",
+            "api_key": "saved-key",
+            "whisper_model": "small",
+            "require_ai_narrative": False,
+        }
+    )
+    captured = {}
+
+    def fake_complete(gateway, requirement, theme, target_duration_ms, narrative) -> dict:
+        """记录智能补全使用的模型和业务参数。
+
+        参数:
+            gateway: 待调用的模型网关。
+            requirement: 用户需求。
+            theme: 当前主题。
+            target_duration_ms: 当前目标时长。
+            narrative: 当前叙事方式。
+
+        返回:
+            固定结构化补全结果。
+        """
+        captured.update(
+            config=gateway._config,
+            values=(requirement, theme, target_duration_ms, narrative),
+        )
+        return {
+            "requirement": "补全后的需求",
+            "theme": "团队成长",
+            "target_duration_ms": 30000,
+            "narrative": "观点递进",
+            "constraints": ["完整句优先"],
+        }
+
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.OpenAICompatibleModelGateway.complete_requirements",
+        fake_complete,
+    )
+
+    result = complete_desktop_requirements("招聘视频", "招聘", 20000, "故事叙述")
+
+    assert result["theme"] == "团队成长"
+    assert captured["values"] == ("招聘视频", "招聘", 20000, "故事叙述")
+    assert captured["config"].api_key == "saved-key"
 
 
 @pytest.mark.parametrize(

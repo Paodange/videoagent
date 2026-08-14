@@ -10,6 +10,7 @@ from time import monotonic, sleep
 import pytest
 
 from video_agent.mcp import server
+from video_agent.editing.speech import SpeechPassage
 from video_agent.media.probe import MediaInfo, MediaStream
 
 
@@ -298,6 +299,8 @@ def test_project_scan_edit_and_task_status(tmp_path: Path, monkeypatch) -> None:
     assert task["status"] == "queued"
     assert completed["status"] == "completed"
     assert completed["result"]["count"] == 1
+    assert completed["phase"] == "scan"
+    assert completed["current"] == completed["total"] == 1
     assert edit["timeline"]["tracks"][0]["clips"][0]["source"] == str(
         materials / "a.mp4"
     )
@@ -305,6 +308,66 @@ def test_project_scan_edit_and_task_status(tmp_path: Path, monkeypatch) -> None:
     assert edit["selection_evidence"][0]["score"] == 0
     assert edit["selection_method"] == "keyword_fallback"
     assert edit["fallback_reason"] == "模型网关未配置"
+
+
+def test_project_suggest_creation_uses_trusted_passage_excerpts(monkeypatch) -> None:
+    """验证素材建议只向模型发送本地可信候选字幕。
+
+    参数:
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    passages = [
+        SpeechPassage(
+            id="passage-1",
+            material_id="material-1",
+            sentence_ids=("sentence-1",),
+            start_ms=0,
+            end_ms=3000,
+            text="我从新人逐渐成长为项目负责人。",
+        )
+    ]
+    calls = []
+
+    class SuggestionGateway:
+        """记录素材建议输入的测试模型网关。"""
+
+        def suggest_creation(
+            self, requirement: str, current: dict, transcript_excerpts: list[dict]
+        ) -> dict:
+            """返回固定建议并记录可信字幕输入。
+
+            参数:
+                requirement: 用户创作需求。
+                current: 当前创作参数。
+                transcript_excerpts: 服务端可信字幕摘录。
+
+            返回:
+                固定结构化创作建议。
+            """
+            calls.append((requirement, current, transcript_excerpts))
+            return {
+                "themes": ["团队成长"],
+                "target_duration_ms": 30000,
+                "narratives": ["故事弧线"],
+                "reason": "素材包含成长过程。",
+            }
+
+    monkeypatch.setattr(
+        server,
+        "_load_logical_context",
+        lambda *args: ({"id": "project-1"}, Path("."), {}, [], passages),
+    )
+    monkeypatch.setattr(server, "_create_model_gateway", lambda: (SuggestionGateway(), None))
+
+    result = server.project_suggest_creation(
+        "project-1", "突出成长", "招聘", 20000, "故事叙述"
+    )
+
+    assert result["themes"] == ["团队成长"]
+    assert result["source_candidate_count"] == 1
+    assert calls[0][2] == [
+        {"id": "passage-1", "text": "我从新人逐渐成长为项目负责人。", "duration_ms": 3000}
+    ]
 
 
 def test_edit_create_uses_and_persists_requirement_selection(
@@ -653,8 +716,9 @@ def test_server_registers_minimum_tools() -> None:
         "project_learn_style",
         "project_analyze_materials",
         "project_get_analysis_report",
-        "project_scan_materials",
-        "material_search",
+            "project_scan_materials",
+            "project_suggest_creation",
+            "material_search",
         "style_get",
         "style_list",
         "style_revise",

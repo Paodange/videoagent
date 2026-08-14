@@ -271,3 +271,90 @@ def test_gateway_rejects_invalid_narrative_plan(
             3000,
             [{"id": "passage-1", "text": "可信原文。", "duration_ms": 1000}],
         )
+
+
+def test_gateway_completes_structured_requirements(model_server) -> None:
+    """验证模型补全返回可确认的严格结构化创作需求。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "requirement": "制作真诚的招聘口播，结尾邀请加入",
+            "theme": "靠谱团队",
+            "target_duration_ms": 30000,
+            "narrative": "问题—解决",
+            "constraints": ["保留完整句", "删除重复观点", "保留原声"],
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.complete_requirements("制作招聘视频", "招聘", 20000, "故事叙述")
+
+    assert result["theme"] == "靠谱团队"
+    assert result["constraints"] == ["保留完整句", "删除重复观点", "保留原声"]
+    user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
+    assert user_content["target_duration_ms"] == 20000
+
+
+@pytest.mark.parametrize(
+    "content,message",
+    [
+        ('{"requirement":"x"}', "顶层字段"),
+        (
+            '{"requirement":"x","theme":"t","target_duration_ms":1000,'
+            '"narrative":"n","constraints":[]}',
+            "target_duration_ms",
+        ),
+        (
+            '{"requirement":"x","theme":"t","target_duration_ms":20000,'
+            '"narrative":"n","constraints":[1]}',
+            "constraint",
+        ),
+    ],
+)
+def test_gateway_rejects_invalid_completed_requirements(
+    model_server, content: str, message: str
+) -> None:
+    """验证需求补全拒绝字段缺失、非法时长和非文本约束。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+        content: 假模型返回内容。
+        message: 期望错误文本。
+    """
+    _ModelHandler.response_content = content
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    with pytest.raises(ModelGatewayError, match=message):
+        gateway.complete_requirements("需求", "主题", 20000, "叙事")
+
+
+def test_gateway_suggests_creation_from_trusted_transcripts(model_server) -> None:
+    """验证模型基于服务端字幕摘录返回严格创作建议。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "themes": ["团队成长", "真实员工故事"],
+            "target_duration_ms": 45000,
+            "narratives": ["故事弧线", "案例证明"],
+            "reason": "素材包含经历、转折和结论，适合递进表达。",
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+    excerpts = [{"id": "p1", "text": "我从新人开始成长。", "duration_ms": 3000}]
+
+    result = gateway.suggest_creation(
+        "突出团队成长",
+        {"theme": "招聘", "target_duration_ms": 30000, "narrative": "故事叙述"},
+        excerpts,
+    )
+
+    assert result["target_duration_ms"] == 45000
+    assert result["narratives"] == ["故事弧线", "案例证明"]
+    user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
+    assert user_content["transcript_excerpts"] == excerpts
