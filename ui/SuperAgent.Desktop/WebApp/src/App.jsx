@@ -26,6 +26,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
+import { durationToMilliseconds, millisecondsToDurationInput } from "./creation-options.js";
 
 const initialPrompt = "";
 const stages = ["解析素材", "生成叙事方案", "预览", "导入剪映"];
@@ -118,18 +119,30 @@ function Sidebar({ active, onNavigate }) {
 
 /**
  * 渲染可选择的短标签组。
- * @param {{label: string, values: string[], value: string, onChange: (value: string) => void}} props 标签名称、选项、当前值和选择回调。
+ * @param {{label: string, values: string[], value: string, onChange: (value: string) => void, customPlaceholder?: string}} props 标签名称、选项、当前值、选择回调和可选自定义输入提示。
  * @returns {JSX.Element} 标签选择组件。
  */
-function ChoiceGroup({ label, values, value, onChange }) {
+function ChoiceGroup({ label, values, value, onChange, customPlaceholder }) {
+  const customValue = values.includes(value) ? "" : value;
   return (
     <div className="choice-group">
       <span className="choice-label">{label}</span>
       <div className="choice-list">
         {values.map((item) => <button key={item} className={item === value ? "choice selected" : "choice"} aria-pressed={item === value} onClick={() => onChange(item)}>{item}</button>)}
+        {customPlaceholder && <input className={customValue ? "choice-custom selected" : "choice-custom"} value={customValue} maxLength={80} onChange={(event) => onChange(event.target.value)} placeholder={customPlaceholder} aria-label={`${label}自定义输入`} />}
       </div>
     </div>
   );
+}
+
+/**
+ * 渲染目标时长快捷项和自定义秒数输入。
+ * @param {{value: string, onChange: (value: string) => void}} props 当前秒数和修改回调。
+ * @returns {JSX.Element} 可输入任意支持秒数的时长组件。
+ */
+function DurationChoiceGroup({ value, onChange }) {
+  const presets = ["15", "20", "30", "45"];
+  return <div className="choice-group"><span className="choice-label">目标时长</span><div className="choice-list">{presets.map((item) => <button key={item} className={item === value ? "choice selected" : "choice"} aria-pressed={item === value} onClick={() => onChange(item)}>{item}秒</button>)}<label className="duration-custom"><input type="number" min="5" max="600" step="1" value={value} onChange={(event) => onChange(event.target.value)} aria-label="自定义目标时长" /><span>秒</span></label></div></div>;
 }
 
 /**
@@ -167,6 +180,17 @@ function Safeguards() {
  */
 function ProgressSteps({ current }) {
   return <div className="progress-steps" aria-label="创作进度">{stages.map((stage, index) => <div className={index <= current ? "step active" : "step"} key={stage}><span>{index < current ? <Check size={15} weight="bold" /> : index + 1}</span><strong>{stage}</strong>{index < stages.length - 1 && <i />}</div>)}</div>;
+}
+
+/**
+ * 渲染首次扫描和分析的逐素材进度。
+ * @param {{progress: number | null, current: number | null, total: number | null, phase: string | null, message: string}} props 后端任务进度字段。
+ * @returns {JSX.Element | null} 有素材总数时显示的进度条。
+ */
+function MaterialProgress({ progress, current, total, phase, message }) {
+  if (!total) return null;
+  const phaseName = phase === "scan" ? "扫描素材" : phase === "analysis" ? "分析素材" : "处理素材";
+  return <div className="material-progress" role="status" aria-live="polite"><div><strong>{phaseName}</strong><span>{current ?? 0}/{total} · {progress ?? 0}%</span></div><div className="material-progress-track"><span style={{ width: `${Math.min(100, Math.max(0, progress ?? 0))}%` }} /></div><small>{message}</small></div>;
 }
 
 /**
@@ -280,6 +304,35 @@ function SettingsPage({ settings, apiKey, busy, message, error, onChange, onApiK
 }
 
 /**
+ * 渲染AI补全前后的创作需求对比并等待用户确认。
+ * @param {{original: Record<string, unknown>, proposed: Record<string, unknown>, onApply: () => void, onClose: () => void}} props 原始需求、模型建议和确认回调。
+ * @returns {JSX.Element} 需求补全确认弹窗。
+ */
+function RequirementCompletionDialog({ original, proposed, onApply, onClose }) {
+  const rows = [
+    ["创作需求", original.requirement, proposed.requirement],
+    ["主题", original.theme, proposed.theme],
+    ["目标时长", formatSeconds(original.targetDurationMs), formatSeconds(proposed.target_duration_ms)],
+    ["叙事方式", original.narrative, proposed.narrative],
+  ];
+  return <div className="modal-backdrop" role="presentation"><section className="narrative-dialog requirement-dialog" role="dialog" aria-modal="true" aria-labelledby="completion-title"><div className="dialog-header"><div><span className="status-chip ready"><MagicWand />AI 约束补全</span><h2 id="completion-title">确认后再替换当前需求</h2><p>模型建议不会自动生效，你可以对照修改前后内容。</p></div><button aria-label="关闭需求补全" onClick={onClose}><X /></button></div><div className="comparison-grid"><strong>字段</strong><strong>修改前</strong><strong>AI建议</strong>{rows.flatMap(([label, before, after]) => [<span key={`${label}-label`}>{label}</span>, <p key={`${label}-before`}>{before}</p>, <p key={`${label}-after`}>{after}</p>])}</div><div className="constraint-list"><strong>补充约束</strong>{proposed.constraints?.map((item) => <span key={item}><Check />{item}</span>)}</div><div className="dialog-actions"><button className="secondary-button" onClick={onClose}>保留原内容</button><button className="primary" onClick={onApply}><Check />采用AI建议</button></div></section></div>;
+}
+
+/**
+ * 渲染基于真实素材字幕生成的主题、时长和叙事方式建议。
+ * @param {{suggestion: Record<string, unknown>, current: Record<string, unknown>, onApply: (settings: Record<string, unknown>) => void}} props AI建议、当前设置和继续规划回调。
+ * @returns {JSX.Element} 素材创作建议确认弹窗。
+ */
+function CreationSuggestionDialog({ suggestion, current, onApply }) {
+  const [selectedTheme, setSelectedTheme] = useState(suggestion.themes?.[0] ?? current.theme);
+  const [selectedNarrative, setSelectedNarrative] = useState(suggestion.narratives?.[0] ?? current.narrative);
+  const [selectedDuration, setSelectedDuration] = useState(millisecondsToDurationInput(suggestion.target_duration_ms));
+  /** 使用弹窗内当前选择继续生成叙事方案。 */
+  const apply = () => onApply({ theme: selectedTheme, narrative: selectedNarrative, targetDurationMs: durationToMilliseconds(selectedDuration) });
+  return <div className="modal-backdrop" role="presentation"><section className="narrative-dialog suggestion-dialog" role="dialog" aria-modal="true" aria-labelledby="suggestion-title"><div className="dialog-header"><div><span className="status-chip ready"><Brain />真实素材建议</span><h2 id="suggestion-title">根据素材文案调整创作方向</h2><p>AI参考了 {suggestion.source_candidate_count} 个可信完整句候选；确认前不会创建剪辑。</p></div></div><div className="suggestion-reason">{suggestion.reason}</div><ChoiceGroup label="主题建议" values={suggestion.themes ?? []} value={selectedTheme} onChange={setSelectedTheme} customPlaceholder="自定义主题" /><DurationChoiceGroup value={selectedDuration} onChange={setSelectedDuration} /><ChoiceGroup label="叙事方式" values={suggestion.narratives ?? []} value={selectedNarrative} onChange={setSelectedNarrative} customPlaceholder="自定义叙事" /><div className="dialog-actions"><button className="secondary-button" onClick={() => onApply({ theme: current.theme, narrative: current.narrative, targetDurationMs: current.targetDurationMs })}>沿用当前设置</button><button className="primary" onClick={apply}><Check />采用并生成叙事</button></div></section></div>;
+}
+
+/**
  * 渲染AI生成的待确认叙事方案及逐段原文证据。
  * @param {{plan: Record<string, unknown>, busy: boolean, onConfirm: () => void, onRegenerate: () => void, onClose: () => void}} props 叙事方案、忙碌状态和操作回调。
  * @returns {JSX.Element} 叙事确认弹窗。
@@ -297,7 +350,7 @@ export function App() {
   const [activeNav, setActiveNav] = useState("create");
   const [prompt, setPrompt] = useState(initialPrompt);
   const [theme, setTheme] = useState("招聘");
-  const [duration, setDuration] = useState("20秒");
+  const [duration, setDuration] = useState("20");
   const [narrative, setNarrative] = useState("故事叙述");
   const [stage, setStage] = useState(0);
   const [generating, setGenerating] = useState(false);
@@ -311,6 +364,10 @@ export function App() {
   const [evidenceOpen, setEvidenceOpen] = useState(false);
   const [narrativePlan, setNarrativePlan] = useState(null);
   const [narrativePlanOpen, setNarrativePlanOpen] = useState(false);
+  const [completingRequirements, setCompletingRequirements] = useState(false);
+  const [requirementCompletion, setRequirementCompletion] = useState(null);
+  const [creationSuggestion, setCreationSuggestion] = useState(null);
+  const [materialProgress, setMaterialProgress] = useState({ progress: null, current: null, total: null, phase: null });
   const [materials, setMaterials] = useState([]);
   const [modelSettings, setModelSettings] = useState(defaultModelSettings);
   const [modelApiKey, setModelApiKey] = useState("");
@@ -332,11 +389,19 @@ export function App() {
       const data = event.data ?? {};
       if (data.type === "materials-selected") {
         setMaterials([{ name: data.name, path: data.path, countText: "等待扫描" }]);
-        setReport(null); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setStage(0); setError("");
+        setReport(null); setEdit(null); setNarrativePlan(null); setCreationSuggestion(null); setPreviewUrl(""); setStage(0); setError(""); setMaterialProgress({ progress: null, current: null, total: null, phase: null });
       } else if (data.type === "workflow-status") {
-        setGenerating(data.stage < 3); setImporting(data.stage === 3); setStage(data.stage); setWorkflowMessage(data.message); setError(""); if (data.stage === 0) setMaterials((items) => items.map((item) => ({ ...item, countText: data.message?.includes("分析") ? "正在分析" : "正在扫描" })));
+        setGenerating(data.stage < 3); setImporting(data.stage === 3); setStage(data.stage); setWorkflowMessage(data.message); setError(""); if (data.stage === 0) { setMaterialProgress({ progress: data.progress, current: data.current, total: data.total, phase: data.phase }); setMaterials((items) => items.map((item) => ({ ...item, countText: data.total ? `${data.current ?? 0}/${data.total} ${data.phase === "analysis" ? "分析中" : "扫描中"}` : data.message?.includes("分析") ? "正在分析" : "正在扫描" }))); }
+      } else if (data.type === "requirements-completed") {
+        setCompletingRequirements(false); setRequirementCompletion({ original: data.original, proposed: data.proposed }); setError("");
+      } else if (data.type === "requirements-completion-failed") {
+        setCompletingRequirements(false); setError(data.message);
+      } else if (data.type === "creation-suggestions-ready") {
+        setGenerating(false); setStage(1); setWorkflowMessage("素材分析完成，等待确认AI创作建议"); setReport(data.report); setCreationSuggestion(data.suggestion); setMaterialProgress({ progress: 100, current: data.report?.total, total: data.report?.total, phase: "analysis" }); if (data.report) setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
+      } else if (data.type === "creation-suggestions-unavailable") {
+        setWorkflowMessage(data.message); if (data.report) { setReport(data.report); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` }))); }
       } else if (data.type === "narrative-plan-ready") {
-        setGenerating(false); setImporting(false); setStage(1); setWorkflowMessage("叙事方案已生成，等待确认"); if (data.report) { setReport(data.report); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` }))); } setNarrativePlan(data.plan); setNarrativePlanOpen(true); setError("");
+        setGenerating(false); setImporting(false); setCreationSuggestion(null); setStage(1); setWorkflowMessage("叙事方案已生成，等待确认"); if (data.report) { setReport(data.report); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` }))); } setNarrativePlan(data.plan); setNarrativePlanOpen(true); setError("");
       } else if (data.type === "generation-completed") {
         setGenerating(false); setImporting(false); setStage(2); setWorkflowMessage("真实预览已生成"); if (data.report) setReport(data.report); setEdit(data.edit); setNarrativePlan(null); setNarrativePlanOpen(false); setPreviewUrl(data.previewUrl); if (data.report) setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
       } else if (data.type === "revision-completed") {
@@ -348,7 +413,7 @@ export function App() {
       } else if (data.type === "jianying-import-failed") {
         setGenerating(false); setImporting(false); setError(data.message); setWorkflowMessage("");
       } else if (data.type === "workflow-failed" || data.type === "bridge-unavailable") {
-        setGenerating(false); setImporting(false); setError(data.message); setWorkflowMessage("");
+        setGenerating(false); setImporting(false); setCompletingRequirements(false); setCreationSuggestion(null); setError(data.message); setWorkflowMessage("");
       } else if (data.type === "workflow-cancelled") {
         setGenerating(false); setImporting(false); setWorkflowMessage(data.message);
       } else if (data.type === "model-settings-loaded" || data.type === "model-settings-saved") {
@@ -383,17 +448,36 @@ export function App() {
     }
     if (!prompt.trim()) { setError("请先描述视频主题、风格和希望表达的内容"); return; }
     if (!materials.length) { setError("请先选择包含视频素材的文件夹"); return; }
+    let targetDurationMs;
+    try { targetDurationMs = durationToMilliseconds(duration); } catch (durationError) { setError(durationError.message); return; }
     setGenerating(true); setError(""); setReport(null); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setStage(0); setWorkflowMessage("正在启动视频处理服务");
-    postHostMessage("start-generation", { requirement: prompt.trim(), theme, narrative, targetDurationMs: Number.parseInt(duration, 10) * 1000 });
+    postHostMessage("start-generation", { requirement: prompt.trim(), theme, narrative, targetDurationMs });
   };
 
   /** 请求WPF宿主打开素材选择器。 */
   const handleChooseMaterials = () => postHostMessage("choose-materials");
 
-  /** 根据当前选择补充完整句、原声、去重和字幕约束。 */
+  /** 调用已配置文本模型生成待确认的结构化创作约束。 */
   const handleOptimize = () => {
-    const base = prompt.trim() || `制作一个${duration}的${theme}主题视频，采用${narrative}。`;
-    setPrompt(`${base.replace(/[。；\s]+$/, "")}。优先选择表达完整且前后连贯的句子，删除重复观点，保留视频原声并自动生成同步字幕。`);
+    if (!modelSettings.model_ready) { setError("请先在设置中配置并保存可用的文本模型"); return; }
+    const requirement = prompt.trim() || `制作一个${duration}秒的${theme}主题视频，采用${narrative}。`;
+    let targetDurationMs;
+    try { targetDurationMs = durationToMilliseconds(duration); } catch (durationError) { setError(durationError.message); return; }
+    setCompletingRequirements(true); setError("");
+    postHostMessage("complete-requirements", { requirement, theme, narrative, targetDurationMs });
+  };
+
+  /** 采用用户确认的AI需求补全结果。 */
+  const applyRequirementCompletion = () => {
+    const proposed = requirementCompletion?.proposed;
+    if (!proposed) return;
+    setPrompt(proposed.requirement); setTheme(proposed.theme); setDuration(millisecondsToDurationInput(proposed.target_duration_ms)); setNarrative(proposed.narrative); setRequirementCompletion(null); setWorkflowMessage("已采用AI补全约束");
+  };
+
+  /** 使用素材建议或原设置继续生成叙事方案。 */
+  const applyCreationSuggestion = (settings) => {
+    setTheme(settings.theme); setNarrative(settings.narrative); setDuration(millisecondsToDurationInput(settings.targetDurationMs)); setCreationSuggestion(null); setGenerating(true); setWorkflowMessage("正在按确认设置生成叙事方案");
+    postHostMessage("continue-with-creation-settings", { requirement: prompt.trim(), theme: settings.theme, narrative: settings.narrative, targetDurationMs: settings.targetDurationMs });
   };
 
   /** 提交单个受控片段修订操作。 */
@@ -413,8 +497,10 @@ export function App() {
   /** 使用当前需求和已分析转录重新调用叙事规划。 */
   const handleRegenerateNarrative = () => {
     if (generating) return;
+    let targetDurationMs;
+    try { targetDurationMs = durationToMilliseconds(duration); } catch (durationError) { setError(durationError.message); return; }
     setGenerating(true); setNarrativePlanOpen(false); setWorkflowMessage("正在重新生成叙事方案");
-    postHostMessage("regenerate-narrative", { requirement: prompt.trim(), theme, narrative, targetDurationMs: Number.parseInt(duration, 10) * 1000 });
+    postHostMessage("regenerate-narrative", { requirement: prompt.trim(), theme, narrative, targetDurationMs });
   };
 
   /**
@@ -448,5 +534,5 @@ export function App() {
    */
   const handleNavigate = (target) => { setActiveNav(target); if (target === "settings") postHostMessage("load-model-settings"); };
 
-  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : <><header className="hero"><div className="hero-title-row"><h1>用自然语言，创作专业视频</h1><button className={modelSettings.model_ready ? "model-badge ready" : "model-badge"} onClick={() => handleNavigate("settings")}><Brain />{modelSettings.model_ready ? modelSettings.model : "未配置AI模型"}</button></div><p>先提取素材文案，由 AI 生成叙事方案供你确认，再创建可编辑视频。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={500} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/500</span><button onClick={handleOptimize}><MagicWand size={18} weight="fill" />智能补全约束</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} /><ChoiceGroup label="目标时长" values={["15秒", "20秒", "30秒", "45秒"]} value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={duration} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div><ClipEditor edit={edit} busy={generating || importing} onRevise={handleRevise} /></section><div className="primary-zone">{stage === 3 && <label className="jianying-target">目标剪映草稿<input value={jianyingProjectName} maxLength={80} disabled={importing} onChange={(event) => setJianyingProjectName(event.target.value)} placeholder="请输入当前已打开的草稿名称" /></label>}<button className={generating ? "primary cancel" : "primary"} disabled={importing} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></>}</main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}{narrativePlanOpen && narrativePlan && <NarrativePlanDialog plan={narrativePlan} busy={generating} onConfirm={handleConfirmNarrative} onRegenerate={handleRegenerateNarrative} onClose={() => setNarrativePlanOpen(false)} />}</div>;
+  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : <><header className="hero"><div className="hero-title-row"><h1>用自然语言，创作专业视频</h1><button className={modelSettings.model_ready ? "model-badge ready" : "model-badge"} onClick={() => handleNavigate("settings")}><Brain />{modelSettings.model_ready ? modelSettings.model : "未配置AI模型"}</button></div><p>先提取素材文案，由 AI 生成叙事方案供你确认，再创建可编辑视频。</p></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}<section className="prompt-panel"><textarea value={prompt} maxLength={1000} placeholder="例如：用招聘口播素材制作20秒短视频，主题是靠谱团队，风格真诚有活力，结尾邀请观众加入。" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" /><div className="prompt-actions"><span>{prompt.length}/1000</span><button disabled={completingRequirements} onClick={handleOptimize}><MagicWand size={18} weight="fill" />{completingRequirements ? "AI补全中" : "智能补全约束"}</button></div><div className="choices-row"><ChoiceGroup label="主题建议" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} customPlaceholder="自定义主题" /><DurationChoiceGroup value={duration} onChange={setDuration} /><ChoiceGroup label="叙事方式" values={["故事叙述", "观点递进", "问题—解决", "痛点—价值", "案例证明", "前后对比", "清单讲解", "故事弧线", "场景拼接", "口播旁白"]} value={narrative} onChange={setNarrative} customPlaceholder="自定义叙事" /></div><div className="materials-row"><div><strong>已选素材（{materialSummary}）</strong><button onClick={handleChooseMaterials}>{materials.length ? "更换素材" : "选择素材"}</button></div><div className="material-list">{materials.length ? materials.map((material) => <MaterialPill key={material.path} {...material} />) : <button className="empty-material" onClick={handleChooseMaterials}><FolderOpen size={24} />选择一个包含口播视频的文件夹</button>}</div><MaterialProgress {...materialProgress} message={workflowMessage} /></div></section><Safeguards /><section className="result-panel"><ProgressSteps current={stage} /><div className="result-content"><AnalysisSummary report={report} edit={edit} workflowMessage={workflowMessage} onEvidence={() => setEvidenceOpen(true)} /><VideoPreview previewUrl={previewUrl} subtitleCount={subtitleCount} /><CreationOverview theme={theme} duration={`${duration}秒`} narrative={narrative} materialSummary={materialSummary} edit={edit} /></div><ClipEditor edit={edit} busy={generating || importing} onRevise={handleRevise} /></section><div className="primary-zone">{stage === 3 && <label className="jianying-target">目标剪映草稿<input value={jianyingProjectName} maxLength={80} disabled={importing} onChange={(event) => setJianyingProjectName(event.target.value)} placeholder="请输入当前已打开的草稿名称" /></label>}<button className={generating ? "primary cancel" : "primary"} disabled={importing} onClick={handleGenerate}>{stage === 3 ? <VideoCamera size={21} /> : <Sparkle size={21} weight="fill" />}{buttonLabel}</button><span role="status" aria-live="polite">{workflowMessage || (materials.length ? "准备就绪" : "请先选择素材")}</span>{edit && stage === 2 && <button className="text-action" onClick={() => setStage(3)}>确认方案，准备导入剪映<ArrowRight /></button>}</div></>}</main>{evidenceOpen && edit && <EvidenceDialog edit={edit} onClose={() => setEvidenceOpen(false)} />}{requirementCompletion && <RequirementCompletionDialog {...requirementCompletion} onApply={applyRequirementCompletion} onClose={() => setRequirementCompletion(null)} />}{creationSuggestion && <CreationSuggestionDialog suggestion={creationSuggestion} current={{ theme, narrative, targetDurationMs: durationToMilliseconds(duration) }} onApply={applyCreationSuggestion} />}{narrativePlanOpen && narrativePlan && <NarrativePlanDialog plan={narrativePlan} busy={generating} onConfirm={handleConfirmNarrative} onRegenerate={handleRegenerateNarrative} onClose={() => setNarrativePlanOpen(false)} />}</div>;
 }
