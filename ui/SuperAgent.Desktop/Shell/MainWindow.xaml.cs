@@ -115,6 +115,10 @@ public partial class MainWindow : Window
             case "start-generation":
                 await StartGenerationAsync(message.RootElement);
                 break;
+            case "complete-requirements":
+                await CompleteRequirementsAsync(message.RootElement);
+                break;
+            case "continue-with-creation-settings":
             case "regenerate-narrative":
                 await RegenerateNarrativeAsync(message.RootElement);
                 break;
@@ -375,6 +379,39 @@ public partial class MainWindow : Window
                 "project.analysis_report",
                 new { project_id = projectId },
                 cancellationToken);
+            try
+            {
+                PostWorkflowStatus(1, "running", "正在根据真实素材文案生成创作建议");
+                using var suggestion = await _bridge.InvokeAsync(
+                    "project.suggest_creation",
+                    new
+                    {
+                        project_id = projectId,
+                        requirement,
+                        theme,
+                        target_duration_ms = targetDurationMs,
+                        narrative,
+                    },
+                    cancellationToken);
+                PostWebMessage(new
+                {
+                    type = "creation-suggestions-ready",
+                    stage = 1,
+                    projectId,
+                    report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
+                    suggestion = JsonSerializer.Deserialize<object>(suggestion.RootElement.GetRawText()),
+                });
+                return;
+            }
+            catch (InvalidOperationException error)
+            {
+                PostWebMessage(new
+                {
+                    type = "creation-suggestions-unavailable",
+                    message = $"素材创作建议暂不可用，将沿用当前设置：{error.Message}",
+                    report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
+                });
+            }
             PostWorkflowStatus(1, "running", "正在保护完整句、去重并组织叙事");
             using var plan = await _bridge.InvokeAsync(
                 "edit.plan_logical",
@@ -411,6 +448,54 @@ public partial class MainWindow : Window
             _currentTaskId = null;
             _workflowCancellation.Dispose();
             _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 调用已保存的文本模型补全创作约束，并把原始输入和建议结果交给用户确认。
+    /// </summary>
+    /// <param name="message">包含需求、主题、目标时长和叙事方式的前端消息。</param>
+    /// <returns>模型补全成功或失败消息发送完成时结束的任务。</returns>
+    private async Task CompleteRequirementsAsync(JsonElement message)
+    {
+        if (_bridge is null)
+        {
+            PostWebMessage(new
+            {
+                type = "requirements-completion-failed",
+                message = "视频处理服务尚未就绪，请重新启动应用",
+            });
+            return;
+        }
+        try
+        {
+            var requirement = GetRequiredString(message, "requirement", "请先输入创作需求");
+            var theme = GetRequiredString(message, "theme", "请先设置主题");
+            var narrative = GetRequiredString(message, "narrative", "请先设置叙事方式");
+            var targetDurationMs = message.GetProperty("targetDurationMs").GetInt32();
+            if (targetDurationMs <= 0)
+            {
+                throw new InvalidOperationException("目标时长必须大于零");
+            }
+            using var completed = await _bridge.InvokeAsync(
+                "ai.complete_requirements",
+                new
+                {
+                    requirement,
+                    theme,
+                    target_duration_ms = targetDurationMs,
+                    narrative,
+                });
+            PostWebMessage(new
+            {
+                type = "requirements-completed",
+                original = new { requirement, theme, targetDurationMs, narrative },
+                proposed = JsonSerializer.Deserialize<object>(completed.RootElement.GetRawText()),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new { type = "requirements-completion-failed", message = error.Message });
         }
     }
 
@@ -686,7 +771,20 @@ public partial class MainWindow : Window
             var message = root.TryGetProperty("message", out var messageElement)
                 ? messageElement.GetString() ?? "任务处理中"
                 : "任务处理中";
-            PostWorkflowStatus(stage, status, message, taskId);
+            var progress = root.TryGetProperty("progress", out var progressElement)
+                ? progressElement.GetInt32()
+                : (int?)null;
+            var current = root.TryGetProperty("current", out var currentElement)
+                ? currentElement.GetInt32()
+                : (int?)null;
+            var total = root.TryGetProperty("total", out var totalElement)
+                ? totalElement.GetInt32()
+                : (int?)null;
+            var phase = root.TryGetProperty("phase", out var phaseElement)
+                ? phaseElement.GetString()
+                : null;
+            PostWorkflowStatus(
+                stage, status, message, taskId, progress, current, total, phase);
             if (status == "completed")
             {
                 return root.Clone();
@@ -964,13 +1062,32 @@ public partial class MainWindow : Window
     /// <param name="status">后端任务状态。</param>
     /// <param name="message">用户可读的状态说明。</param>
     /// <param name="taskId">可选的后端任务ID。</param>
+    /// <param name="progress">可选的当前阶段百分比。</param>
+    /// <param name="current">可选的当前素材序号。</param>
+    /// <param name="total">可选的素材总数。</param>
+    /// <param name="phase">可选的后端处理阶段。</param>
     private void PostWorkflowStatus(
         int stage,
         string status,
         string message,
-        string? taskId = null)
+        string? taskId = null,
+        int? progress = null,
+        int? current = null,
+        int? total = null,
+        string? phase = null)
     {
-        PostWebMessage(new { type = "workflow-status", stage, status, message, taskId });
+        PostWebMessage(new
+        {
+            type = "workflow-status",
+            stage,
+            status,
+            message,
+            taskId,
+            progress,
+            current,
+            total,
+            phase,
+        });
     }
 
     /// <summary>

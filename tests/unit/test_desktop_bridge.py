@@ -20,6 +20,7 @@ def _backend() -> SimpleNamespace:
         "project_scan_materials",
         "project_analyze_materials",
         "project_get_analysis_report",
+        "project_suggest_creation",
         "task_get_status",
         "task_cancel",
         "edit_create_logical",
@@ -53,6 +54,7 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert "edit.create_logical" in health["methods"]
     assert "project.find_by_materials" in health["methods"]
     assert "config.update" in health["methods"]
+    assert "ai.complete_requirements" in health["methods"]
     assert project == {
         "operation": "project_create",
         "name": "演示",
@@ -110,6 +112,33 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         calls.append(("authorize", {"materials_dir": materials_dir, "output_dir": output_dir}))
         return {"materials_dir": materials_dir, "output_dir": output_dir}
 
+    def complete_requirements(
+        requirement: str, theme: str, target_duration_ms: int, narrative: str
+    ) -> dict:
+        """记录模拟的AI需求补全请求。
+
+        参数:
+            requirement: 用户需求。
+            theme: 当前主题。
+            target_duration_ms: 当前目标时长。
+            narrative: 当前叙事方式。
+
+        返回:
+            模拟的结构化补全结果。
+        """
+        calls.append(
+            (
+                "complete",
+                {
+                    "requirement": requirement,
+                    "theme": theme,
+                    "target_duration_ms": target_duration_ms,
+                    "narrative": narrative,
+                },
+            )
+        )
+        return {"requirement": "已补全"}
+
     monkeypatch.setattr(
         "video_agent.desktop_bridge.get_desktop_model_settings",
         get_settings,
@@ -126,6 +155,10 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         "video_agent.desktop_bridge.authorize_desktop_workspace",
         authorize_workspace,
     )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.complete_desktop_requirements",
+        complete_requirements,
+    )
     bridge = DesktopBridge(_backend())
 
     assert bridge.dispatch("config.get", {}) == {"model_ready": False}
@@ -139,12 +172,30 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         "config.authorize_workspace",
         {"materials_dir": "C:/materials", "output_dir": "C:/output"},
     ) == {"materials_dir": "C:/materials", "output_dir": "C:/output"}
+    assert bridge.dispatch(
+        "ai.complete_requirements",
+        {
+            "requirement": "招聘视频",
+            "theme": "招聘",
+            "target_duration_ms": 20000,
+            "narrative": "故事叙述",
+        },
+    ) == {"requirement": "已补全"}
     assert calls == [
         ("update", {"mode": "cloud_model"}),
         ("test", {"mode": "cloud_model"}),
         (
             "authorize",
             {"materials_dir": "C:/materials", "output_dir": "C:/output"},
+        ),
+        (
+            "complete",
+            {
+                "requirement": "招聘视频",
+                "theme": "招聘",
+                "target_duration_ms": 20000,
+                "narrative": "故事叙述",
+            },
         ),
     ]
 

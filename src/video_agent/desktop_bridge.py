@@ -13,6 +13,7 @@ from video_agent.mcp import server
 from video_agent.adapters.jianying import run_jianying_import_task
 from video_agent.desktop_settings import (
     authorize_desktop_workspace,
+    complete_desktop_requirements,
     get_desktop_model_settings,
     test_desktop_model_settings,
     update_desktop_model_settings,
@@ -44,6 +45,7 @@ class DesktopBridge:
             "project.scan": backend.project_scan_materials,
             "project.analyze": backend.project_analyze_materials,
             "project.analysis_report": backend.project_get_analysis_report,
+            "project.suggest_creation": backend.project_suggest_creation,
             "task.status": backend.task_get_status,
             "task.cancel": backend.task_cancel,
             "edit.create_logical": backend.edit_create_logical,
@@ -65,6 +67,7 @@ class DesktopBridge:
                     "config.authorize_workspace",
                     "config.test_model",
                     "config.update",
+                    "ai.complete_requirements",
                     "project.find_by_materials",
                     "jianying.import.start",
                     "jianying.import.status",
@@ -108,6 +111,18 @@ class DesktopBridge:
                 update_desktop_model_settings(settings)
                 if method == "config.update"
                 else test_desktop_model_settings(settings)
+            )
+        if method == "ai.complete_requirements":
+            requirement = params.get("requirement")
+            theme = params.get("theme")
+            narrative = params.get("narrative")
+            target_duration_ms = params.get("target_duration_ms")
+            if not all(isinstance(item, str) for item in (requirement, theme, narrative)):
+                raise ValueError("requirement、theme 和 narrative 必须是字符串")
+            if isinstance(target_duration_ms, bool) or not isinstance(target_duration_ms, int):
+                raise ValueError("target_duration_ms 必须是整数")
+            return complete_desktop_requirements(
+                requirement, theme, target_duration_ms, narrative
             )
         if method == "project.find_by_materials":
             materials_dir = params.get("materials_dir")
