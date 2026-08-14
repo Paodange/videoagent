@@ -23,6 +23,8 @@ def _backend() -> SimpleNamespace:
         "task_get_status",
         "task_cancel",
         "edit_create_logical",
+        "edit_plan_logical",
+        "edit_create_from_logical_plan",
         "edit_revise",
         "edit_render_preview",
         "edit_export_jianying",

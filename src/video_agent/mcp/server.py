@@ -2335,26 +2335,182 @@ def _trusted_transcript_spans(
 
 
 @mcp.tool()
+def edit_plan_logical(
+    project_id: str,
+    requirement: str,
+    target_duration_ms: int = 60000,
+    max_passage_duration_ms: int = 15000,
+    require_model: bool | None = None,
+) -> dict:
+    """根据完整转录生成可确认的AI或规则叙事方案，但不创建剪辑。
+
+    参数:
+        project_id: 叙事方案所属项目 ID。
+        requirement: 用户的自然语言成片需求。
+        target_duration_ms: 目标成片时长，单位毫秒；完整句保护优先于目标时长。
+        max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
+        require_model: 是否强制使用AI；为空时读取桌面模型策略。
+
+    返回:
+        包含规划方式、叙事槽位、原文、理由和限制的待确认方案。
+
+    异常:
+        ValueError: 项目、转录、模型策略或叙事结果不可信时抛出。
+        OSError: 项目、转录或方案记录无法读写时抛出。
+    """
+    project, _, _, sentences, passages = _load_logical_context(
+        project_id, requirement, target_duration_ms, max_passage_duration_ms
+    )
+    plan, planning_method, fallback_reason = _build_logical_plan(
+        passages, requirement.strip(), target_duration_ms, require_model
+    )
+    passage_by_id = {item.id: item for item in passages}
+    slots = []
+    for slot in plan.slots:
+        passage = passage_by_id[slot.passage_id]
+        slots.append(
+            {
+                "role": slot.role.value,
+                "passage_id": passage.id,
+                "reason": slot.reason,
+                "text": passage.text,
+                "material_id": passage.material_id,
+                "start_ms": passage.start_ms,
+                "end_ms": passage.end_ms,
+                "duration_ms": passage.duration_ms,
+                "sentence_count": len(passage.sentence_ids),
+            }
+        )
+    record = {
+        "id": f"narrative_{uuid4().hex}",
+        "project_id": project["id"],
+        "status": "awaiting_confirmation",
+        "requirement": requirement.strip(),
+        "target_duration_ms": target_duration_ms,
+        "actual_duration_ms": plan.actual_duration_ms,
+        "max_passage_duration_ms": max_passage_duration_ms,
+        "planning_method": planning_method,
+        "fallback_reason": fallback_reason,
+        "candidate_count": len(passages),
+        "sentence_count": len(sentences),
+        "slots": slots,
+        "missing_roles": [item.value for item in plan.missing_roles],
+        "reshoot_suggestions": list(plan.reshoot_suggestions),
+        "limitations": list(plan.limitations),
+        "logical_plan": plan.model_dump(mode="json"),
+        "candidate_fingerprint": _logical_candidate_fingerprint(passages),
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    return _write("narrative_plans", record)
+
+
+@mcp.tool()
+def edit_create_from_logical_plan(plan_id: str) -> dict:
+    """确认持久化叙事方案后，以相同可信转录创建可编辑剪辑。
+
+    参数:
+        plan_id: 用户已经确认的叙事方案ID。
+
+    返回:
+        包含视频轨、字幕轨和选段证据的新剪辑记录。
+
+    异常:
+        ValueError: 方案不存在、已确认或候选转录发生变化时抛出。
+        OSError: 项目、转录、方案或剪辑记录无法读写时抛出。
+    """
+    record = _read("narrative_plans", plan_id)
+    project_id = record.get("project_id")
+    if not isinstance(project_id, str):
+        raise ValueError("叙事方案项目归属不可信")
+    if record.get("status") != "awaiting_confirmation":
+        raise ValueError("叙事方案已经确认或状态不可用")
+    project, materials_dir, material_by_id, sentences, passages = _load_logical_context(
+        project_id,
+        record.get("requirement", ""),
+        record.get("target_duration_ms", 0),
+        record.get("max_passage_duration_ms", 0),
+    )
+    if record.get("candidate_fingerprint") != _logical_candidate_fingerprint(passages):
+        raise ValueError("素材转录在叙事确认前发生变化，请重新生成方案")
+    plan = LogicalEditPlan.model_validate(record.get("logical_plan"))
+    edit = _create_logical_edit_record(
+        project,
+        materials_dir,
+        material_by_id,
+        sentences,
+        passages,
+        plan,
+        record["planning_method"],
+        record.get("fallback_reason"),
+        narrative_plan_id=plan_id,
+    )
+    record.update(status="confirmed", edit_id=edit["id"], updated_at=_now())
+    _write("narrative_plans", record)
+    return edit
+
+
+@mcp.tool()
 def edit_create_logical(
     project_id: str,
     requirement: str,
     target_duration_ms: int = 60000,
     max_passage_duration_ms: int = 15000,
+    require_model: bool | None = None,
 ) -> dict:
-    """根据逐句转录创建完整句保护、去重且可解释的口播粗剪。
+    """兼容旧调用，一次完成叙事规划和逻辑口播粗剪创建。
 
     参数:
         project_id: 剪辑所属项目 ID。
         requirement: 用户的自然语言成片需求。
-        target_duration_ms: 目标成片时长，单位毫秒；完整句保护优先于目标时长。
+        target_duration_ms: 目标成片时长，单位毫秒。
         max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
+        require_model: 是否强制使用AI；为空时读取桌面模型策略。
 
     返回:
         包含视频轨、字幕轨、叙事计划和选择证据的新剪辑记录。
 
     异常:
-        ValueError: 项目、转录记录、时间范围或参数不可信时抛出。
+        ValueError: 项目、转录、模型策略或叙事结果不可信时抛出。
         OSError: 项目、素材或剪辑记录无法读写时抛出。
+    """
+    project, materials_dir, material_by_id, sentences, passages = _load_logical_context(
+        project_id, requirement, target_duration_ms, max_passage_duration_ms
+    )
+    plan, planning_method, fallback_reason = _build_logical_plan(
+        passages, requirement.strip(), target_duration_ms, require_model
+    )
+    return _create_logical_edit_record(
+        project,
+        materials_dir,
+        material_by_id,
+        sentences,
+        passages,
+        plan,
+        planning_method,
+        fallback_reason,
+    )
+
+
+def _load_logical_context(
+    project_id: str,
+    requirement: str,
+    target_duration_ms: int,
+    max_passage_duration_ms: int,
+) -> tuple[dict, Path, dict[str, dict], list, list[SpeechPassage]]:
+    """加载并校验逻辑口播规划所需的项目、素材、完整句和候选段落。
+
+    参数:
+        project_id: 逻辑口播所属项目ID。
+        requirement: 用户自然语言需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        max_passage_duration_ms: 单个候选段落最大时长，单位毫秒。
+
+    返回:
+        项目、素材目录、素材索引、完整句和候选段落。
+
+    异常:
+        ValueError: 项目、参数、转录归属或时间边界不可信时抛出。
     """
     project = _authorized_project(project_id)
     if not requirement.strip():
@@ -2386,6 +2542,34 @@ def edit_create_logical(
     if not sentences:
         raise ValueError("当前项目没有可靠的逐句转录，无法创建逻辑口播剪辑")
     passages = build_speech_passages(sentences, max_passage_duration_ms)
+    return project, materials_dir, material_by_id, sentences, passages
+
+
+def _build_logical_plan(
+    passages: list[SpeechPassage],
+    requirement: str,
+    target_duration_ms: int,
+    require_model: bool | None,
+) -> tuple[LogicalEditPlan, str, str | None]:
+    """按模型策略生成逻辑叙事计划，并在允许时提供确定性降级。
+
+    参数:
+        passages: 已完成完整句保护的候选段落。
+        requirement: 用户自然语言需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        require_model: 是否强制使用AI；为空时读取桌面环境策略。
+
+    返回:
+        叙事计划、规划方式和可选降级原因。
+
+    异常:
+        ValueError: AI被强制要求但未配置或调用失败时抛出。
+    """
+    ai_required = (
+        require_model
+        if require_model is not None
+        else os.environ.get("VIDEO_AGENT_REQUIRE_AI_NARRATIVE") == "1"
+    )
     try:
         gateway, model_denial = _create_model_gateway()
     except Exception as error:
@@ -2398,17 +2582,72 @@ def edit_create_logical(
             planning_method = "model_narrative"
             fallback_reason = None
         except Exception as error:
+            if ai_required:
+                raise ValueError(
+                    f"AI叙事规划失败，已禁止规则降级: {_safe_error_message(error)}"
+                ) from error
             plan = build_deterministic_narrative_plan(
                 passages, requirement.strip(), target_duration_ms
             )
             planning_method = "deterministic_fallback"
             fallback_reason = f"{type(error).__name__}: {_safe_error_message(error)}"
     else:
+        if ai_required:
+            raise ValueError(f"AI叙事规划不可用: {model_denial or '模型网关未配置'}")
         plan = build_deterministic_narrative_plan(
             passages, requirement.strip(), target_duration_ms
         )
         planning_method = "deterministic_fallback"
         fallback_reason = model_denial or "模型网关未配置"
+    return plan, planning_method, fallback_reason
+
+
+def _logical_candidate_fingerprint(passages: list[SpeechPassage]) -> str:
+    """计算候选段落内容与边界指纹，防止确认时使用变化后的转录。
+
+    参数:
+        passages: 待绑定的完整句候选段落。
+
+    返回:
+        覆盖候选ID、原文和时间边界的SHA-256十六进制摘要。
+    """
+    payload = "\n".join(
+        f"{item.id}|{item.material_id}|{item.start_ms}|{item.end_ms}|{item.text}"
+        for item in passages
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _create_logical_edit_record(
+    project: dict,
+    materials_dir: Path,
+    material_by_id: dict[str, dict],
+    sentences: list,
+    passages: list[SpeechPassage],
+    plan: LogicalEditPlan,
+    planning_method: str,
+    fallback_reason: str | None,
+    narrative_plan_id: str | None = None,
+) -> dict:
+    """把已校验叙事计划转换为同步视频、原声和字幕时间线。
+
+    参数:
+        project: 已授权项目记录。
+        materials_dir: 已授权素材根目录。
+        material_by_id: 可信视频素材索引。
+        sentences: 可信完整句列表。
+        passages: 可信候选段落列表。
+        plan: 已通过模型协议或确定性规则校验的叙事计划。
+        planning_method: 本次使用的规划方式。
+        fallback_reason: 可选的模型降级原因。
+        narrative_plan_id: 可选的用户确认叙事方案ID。
+
+    返回:
+        已持久化的逻辑剪辑记录。
+
+    异常:
+        ValueError: 计划没有选择候选或素材视频流缺失时抛出。
+    """
     passage_by_id = {item.id: item for item in passages}
     sentence_by_id = {item.id: item for item in sentences}
     video_clips, subtitle_clips, evidence = [], [], []
@@ -2472,8 +2711,9 @@ def edit_create_logical(
     )
     edit = {
         "id": f"edit_{uuid4().hex}",
-        "project_id": project_id,
-        "requirement": requirement.strip(),
+        "project_id": project["id"],
+        "requirement": plan.requirement,
+        "narrative_plan_id": narrative_plan_id,
         "planning_method": planning_method,
         "fallback_reason": fallback_reason,
         "logical_plan": plan.model_dump(mode="json"),
@@ -2482,7 +2722,7 @@ def edit_create_logical(
         "created_at": _now(),
         "updated_at": _now(),
     }
-    _write("edit_authorizations", {"id": edit["id"], "project_id": project_id})
+    _write("edit_authorizations", {"id": edit["id"], "project_id": project["id"]})
     return _write("edits", edit)
 
 

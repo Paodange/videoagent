@@ -46,6 +46,8 @@ class DesktopBridge:
             "task.status": backend.task_get_status,
             "task.cancel": backend.task_cancel,
             "edit.create_logical": backend.edit_create_logical,
+            "edit.plan_logical": backend.edit_plan_logical,
+            "edit.create_from_plan": backend.edit_create_from_logical_plan,
             "edit.revise": backend.edit_revise,
             "edit.render_preview": backend.edit_render_preview,
             "edit.export_jianying": backend.edit_export_jianying,
