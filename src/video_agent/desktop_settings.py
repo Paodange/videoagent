@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,6 +16,35 @@ from video_agent.runtime import (
 
 _MODES = {"offline", "local_model", "cloud_model"}
 _PROVIDERS = {"none", "bailian", "mimo", "custom"}
+
+
+def authorize_desktop_workspace(materials_dir: str, output_dir: str) -> dict[str, str]:
+    """把用户刚选择的素材目录和桌面输出目录写入安全授权配置。
+
+    参数:
+        materials_dir: 用户通过原生文件夹选择器授权的素材根目录。
+        output_dir: 桌面应用用于预览和导入包的输出根目录。
+
+    返回:
+        规范化后的素材与输出授权根目录。
+
+    异常:
+        ValueError: 路径为空或素材目录不存在时抛出。
+        OSError: 配置或授权文件无法保存时抛出。
+    """
+    if not materials_dir.strip() or not output_dir.strip():
+        raise ValueError("素材目录和输出目录不能为空")
+    materials = Path(materials_dir).expanduser().resolve()
+    output = Path(output_dir).expanduser().resolve()
+    if not materials.is_dir():
+        raise ValueError(f"素材目录不存在或无法访问: {materials}")
+    current = load_desktop_config() or _default_config()
+    updated = current.model_copy(
+        update={"materials_dir": materials, "output_dir": output}
+    )
+    save_desktop_config(updated)
+    apply_desktop_environment(updated)
+    return {"materials_dir": str(materials), "output_dir": str(output)}
 
 
 def get_desktop_model_settings() -> dict[str, Any]:

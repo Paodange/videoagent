@@ -1,8 +1,10 @@
+import json
 from pathlib import Path
 
 import pytest
 
 from video_agent.desktop_settings import (
+    authorize_desktop_workspace,
     get_desktop_model_settings,
     test_desktop_model_settings as check_desktop_model_settings,
     update_desktop_model_settings,
@@ -71,6 +73,39 @@ def test_update_model_settings_saves_key_but_returns_redacted_state(
     assert public["api_key_configured"] is True
     assert "api_key" not in public
     assert get_desktop_model_settings() == public
+
+
+def test_authorize_workspace_updates_material_and_output_trial_roots(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证原生选择的素材目录和桌面输出目录同步写入安全授权。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+    selected = tmp_path / "selected-materials"
+    selected.mkdir()
+    desktop_output = tmp_path / "desktop-output"
+
+    result = authorize_desktop_workspace(str(selected), str(desktop_output))
+
+    saved = load_desktop_config()
+    assert saved is not None
+    assert saved.materials_dir == selected.resolve()
+    assert saved.output_dir == desktop_output.resolve()
+    trial_path = tmp_path / "local" / "SuperAgent" / "trial.json"
+    trial = json.loads(trial_path.read_text(encoding="utf-8"))
+    assert trial["allowed_material_roots"] == [str(selected.resolve())]
+    assert trial["allowed_output_roots"] == [str(desktop_output.resolve())]
+    assert result == {
+        "materials_dir": str(selected.resolve()),
+        "output_dir": str(desktop_output.resolve()),
+    }
 
 
 def test_update_model_settings_preserves_existing_key_when_input_is_blank(

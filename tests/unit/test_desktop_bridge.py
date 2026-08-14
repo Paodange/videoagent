@@ -97,6 +97,19 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         calls.append(("test", settings))
         return {"connected": True}
 
+    def authorize_workspace(materials_dir: str, output_dir: str) -> dict:
+        """记录模拟的桌面工作区授权请求。
+
+        参数:
+            materials_dir: 用户选择的素材目录。
+            output_dir: 桌面输出目录。
+
+        返回:
+            模拟的规范化授权目录。
+        """
+        calls.append(("authorize", {"materials_dir": materials_dir, "output_dir": output_dir}))
+        return {"materials_dir": materials_dir, "output_dir": output_dir}
+
     monkeypatch.setattr(
         "video_agent.desktop_bridge.get_desktop_model_settings",
         get_settings,
@@ -109,6 +122,10 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         "video_agent.desktop_bridge.test_desktop_model_settings",
         test_settings,
     )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.authorize_desktop_workspace",
+        authorize_workspace,
+    )
     bridge = DesktopBridge(_backend())
 
     assert bridge.dispatch("config.get", {}) == {"model_ready": False}
@@ -118,9 +135,17 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
     assert bridge.dispatch(
         "config.test_model", {"settings": {"mode": "cloud_model"}}
     ) == {"connected": True}
+    assert bridge.dispatch(
+        "config.authorize_workspace",
+        {"materials_dir": "C:/materials", "output_dir": "C:/output"},
+    ) == {"materials_dir": "C:/materials", "output_dir": "C:/output"}
     assert calls == [
         ("update", {"mode": "cloud_model"}),
         ("test", {"mode": "cloud_model"}),
+        (
+            "authorize",
+            {"materials_dir": "C:/materials", "output_dir": "C:/output"},
+        ),
     ]
 
 
@@ -138,6 +163,49 @@ def test_find_project_by_materials_reuses_latest_authorized_project(tmp_path) ->
     )
 
     assert result == {"project": {"id": "new", "authorized": True}}
+
+
+def test_find_project_by_materials_skips_project_with_revoked_output_root(tmp_path) -> None:
+    """验证同素材旧项目输出授权失效时跳过旧记录而不是阻塞新建项目。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+    backend = _backend()
+
+    def list_records(kind: str) -> list[dict]:
+        """返回一个输出授权已经撤销的旧项目。
+
+        参数:
+            kind: 待读取的记录类型。
+
+        返回:
+            模拟的旧项目记录列表。
+        """
+        return [
+            {"id": "revoked", "materials_dir": str(tmp_path), "updated_at": "2026-08-14"}
+        ]
+
+    backend._list_records = list_records
+
+    def reject_project(project_id: str) -> dict:
+        """模拟旧项目的输出根目录授权已经撤销。
+
+        参数:
+            project_id: 待校验的旧项目ID。
+
+        异常:
+            ValueError: 始终模拟项目授权失效。
+        """
+        raise ValueError(f"项目授权失效: {project_id}")
+
+    backend._authorized_project = reject_project
+
+    result = DesktopBridge(backend).dispatch(
+        "project.find_by_materials", {"materials_dir": str(tmp_path)}
+    )
+
+    assert result == {"project": None}
 
 
 def test_handle_request_returns_structured_error() -> None:

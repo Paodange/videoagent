@@ -334,7 +334,7 @@ export function App() {
         setMaterials([{ name: data.name, path: data.path, countText: "等待扫描" }]);
         setReport(null); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setStage(0); setError("");
       } else if (data.type === "workflow-status") {
-        setGenerating(data.stage < 3); setImporting(data.stage === 3); setStage(data.stage); setWorkflowMessage(data.message); setError("");
+        setGenerating(data.stage < 3); setImporting(data.stage === 3); setStage(data.stage); setWorkflowMessage(data.message); setError(""); if (data.stage === 0) setMaterials((items) => items.map((item) => ({ ...item, countText: data.message?.includes("分析") ? "正在分析" : "正在扫描" })));
       } else if (data.type === "narrative-plan-ready") {
         setGenerating(false); setImporting(false); setStage(1); setWorkflowMessage("叙事方案已生成，等待确认"); if (data.report) { setReport(data.report); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` }))); } setNarrativePlan(data.plan); setNarrativePlanOpen(true); setError("");
       } else if (data.type === "generation-completed") {

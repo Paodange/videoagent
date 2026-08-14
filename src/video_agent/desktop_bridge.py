@@ -12,6 +12,7 @@ from typing import Any, TextIO
 from video_agent.mcp import server
 from video_agent.adapters.jianying import run_jianying_import_task
 from video_agent.desktop_settings import (
+    authorize_desktop_workspace,
     get_desktop_model_settings,
     test_desktop_model_settings,
     update_desktop_model_settings,
@@ -61,6 +62,7 @@ class DesktopBridge:
                 (
                     "health",
                     "config.get",
+                    "config.authorize_workspace",
                     "config.test_model",
                     "config.update",
                     "project.find_by_materials",
@@ -92,6 +94,12 @@ class DesktopBridge:
             if params:
                 raise ValueError("config.get 不接受业务参数")
             return get_desktop_model_settings()
+        if method == "config.authorize_workspace":
+            materials_dir = params.get("materials_dir")
+            output_dir = params.get("output_dir")
+            if not isinstance(materials_dir, str) or not isinstance(output_dir, str):
+                raise ValueError("materials_dir 和 output_dir 必须是字符串")
+            return authorize_desktop_workspace(materials_dir, output_dir)
         if method in {"config.update", "config.test_model"}:
             settings = params.get("settings")
             if not isinstance(settings, dict):
@@ -232,7 +240,11 @@ class DesktopBridge:
         for project in projects:
             if Path(project.get("materials_dir", "")).resolve() != target:
                 continue
-            return self._backend._authorized_project(project["id"])
+            try:
+                return self._backend._authorized_project(project["id"])
+            except ValueError:
+                # 同一素材的旧项目可能绑定了已撤销输出目录，跳过后创建当前授权项目。
+                continue
         return None
 
     def handle_request(self, request: object) -> dict:

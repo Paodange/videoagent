@@ -110,7 +110,7 @@ public partial class MainWindow : Window
         {
             case "choose-materials":
             case "open-material":
-                ChooseMaterialFolder();
+                await ChooseMaterialFolderAsync();
                 break;
             case "start-generation":
                 await StartGenerationAsync(message.RootElement);
@@ -229,7 +229,8 @@ public partial class MainWindow : Window
     /// <summary>
     /// 打开Windows文件夹选择器，并把用户选择的素材目录通知给前端。
     /// </summary>
-    private void ChooseMaterialFolder()
+    /// <returns>文件夹选择取消或安全授权完成时结束的任务。</returns>
+    private async Task ChooseMaterialFolderAsync()
     {
         var dialog = new OpenFolderDialog
         {
@@ -240,14 +241,29 @@ public partial class MainWindow : Window
         {
             return;
         }
-
-        _materialsPath = dialog.FolderName;
-        PostWebMessage(new
+        if (_bridge is null)
         {
-            type = "materials-selected",
-            path = dialog.FolderName,
-            name = Path.GetFileName(dialog.FolderName),
-        });
+            PostWorkflowFailure("视频处理服务尚未就绪，请重新启动应用");
+            return;
+        }
+        try
+        {
+            // 原生文件夹选择只代表用户意图，还必须同步TrialConfig后才能创建项目。
+            using var _ = await _bridge.InvokeAsync(
+                "config.authorize_workspace",
+                new { materials_dir = dialog.FolderName, output_dir = _mediaRoot });
+            _materialsPath = dialog.FolderName;
+            PostWebMessage(new
+            {
+                type = "materials-selected",
+                path = dialog.FolderName,
+                name = Path.GetFileName(dialog.FolderName),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure($"素材目录授权失败：{error.Message}");
+        }
     }
 
     /// <summary>
