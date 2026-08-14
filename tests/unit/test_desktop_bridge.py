@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from io import StringIO
 from types import SimpleNamespace
 
@@ -107,3 +109,85 @@ def test_serve_handles_multiple_lines_and_invalid_json() -> None:
         "ok": False,
         "error": {"type": "JSONDecodeError", "message": "桌面请求不是有效JSON"},
     }
+
+
+def test_jianying_import_runs_in_background_and_reports_status(tmp_path) -> None:
+    """验证剪映UI自动化在后台执行且协议可持续查询最终状态。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+    release = threading.Event()
+
+    def runner(package_path, project_name, *, reset=False):
+        """模拟等待确认后的剪映导入执行器。
+
+        参数:
+            package_path: 测试导入包目录。
+            project_name: 测试目标草稿名称。
+            reset: 是否重置既有任务状态。
+
+        返回:
+            模拟的剪映任务结果。
+        """
+        release.wait(timeout=2)
+        return {"package": str(package_path), "project_name": project_name, "reset": reset}
+
+    bridge = DesktopBridge(_backend(), jianying_runner=runner)
+    started = bridge.dispatch(
+        "jianying.import.start",
+        {
+            "package_path": str(tmp_path / "package"),
+            "project_name": "目标草稿",
+            "reset": True,
+        },
+    )
+
+    assert started["status"] in {"queued", "running"}
+    release.set()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        status = bridge.dispatch("jianying.import.status", {"job_id": started["id"]})
+        if status["status"] == "completed":
+            break
+        time.sleep(0.01)
+
+    assert status["status"] == "completed"
+    assert status["result"]["project_name"] == "目标草稿"
+    assert status["result"]["reset"] is True
+
+
+def test_jianying_import_reports_safe_failure(tmp_path) -> None:
+    """验证剪映UI自动化异常被隔离为可查询的失败状态。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+
+    def runner(package_path, project_name, *, reset=False):
+        """模拟失败的剪映导入执行器。
+
+        参数:
+            package_path: 测试导入包目录。
+            project_name: 测试目标草稿名称。
+            reset: 是否重置既有任务状态。
+
+        异常:
+            RuntimeError: 始终模拟自动化失败。
+        """
+        raise RuntimeError(f"无法导入 {project_name}")
+
+    bridge = DesktopBridge(_backend(), jianying_runner=runner)
+    started = bridge.dispatch(
+        "jianying.import.start",
+        {"package_path": str(tmp_path / "package"), "project_name": "失败草稿"},
+    )
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        status = bridge.dispatch("jianying.import.status", {"job_id": started["id"]})
+        if status["status"] == "failed":
+            break
+        time.sleep(0.01)
+
+    assert status["status"] == "failed"
+    assert status["message"] == "无法导入 失败草稿"

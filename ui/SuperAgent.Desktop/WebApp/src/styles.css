@@ -144,6 +144,9 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .primary.compact { height: 42px; min-width: 112px; font-size: 14px; float: right; }
 .primary-zone > span { color: #89909e; font-size: 12px; }
 .text-action { border: 0; background: transparent; color: var(--blue); font-weight: 650; cursor: pointer; display: flex; gap: 6px; align-items: center; }
+.jianying-target { width: min(420px, 100%); display: grid; gap: 6px; color: #4f5767; font-size: 12px; font-weight: 650; }
+.jianying-target input { height: 40px; padding: 0 12px; border: 1px solid #cfd5e1; border-radius: 8px; background: #fff; color: var(--text); text-align: center; }
+.jianying-target input:focus { border-color: var(--blue); outline: 3px solid rgba(49, 85, 231, .14); }
 
 .modal-backdrop { position: fixed; inset: 0; background: rgba(26, 31, 43, .38); z-index: 50; display: grid; place-items: center; padding: 24px; }
 .evidence-dialog { width: min(620px, 100%); background: #fff; border-radius: 14px; padding: 24px; box-shadow: 0 24px 70px rgba(20, 28, 55, .22); }

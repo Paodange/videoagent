@@ -2,24 +2,37 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
+import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TextIO
 
 from video_agent.mcp import server
+from video_agent.adapters.jianying import run_jianying_import_task
 from video_agent.runtime import apply_desktop_environment
 
 
 class DesktopBridge:
     """把桌面端JSON请求映射到现有Video Agent领域工具。"""
 
-    def __init__(self, backend: object = server) -> None:
+    def __init__(
+        self,
+        backend: object = server,
+        jianying_runner: Callable[..., dict] = run_jianying_import_task,
+    ) -> None:
         """初始化桌面桥接分派器。
 
         参数:
             backend: 提供项目、任务、剪辑和剪映工具函数的后端模块。
+            jianying_runner: 执行剪映UI自动化导入的任务函数。
         """
         self._backend = backend
+        self._jianying_runner = jianying_runner
+        self._jianying_jobs: dict[str, dict[str, Any]] = {}
+        self._jianying_jobs_lock = threading.Lock()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jianying-import")
         self._handlers: dict[str, Callable[..., dict]] = {
             "project.create": backend.project_create,
             "project.scan": backend.project_scan_materials,
@@ -36,7 +49,17 @@ class DesktopBridge:
     @property
     def methods(self) -> tuple[str, ...]:
         """返回桌面协议当前允许调用的方法名。"""
-        return tuple(sorted(("health", "project.find_by_materials", *self._handlers)))
+        return tuple(
+            sorted(
+                (
+                    "health",
+                    "project.find_by_materials",
+                    "jianying.import.start",
+                    "jianying.import.status",
+                    *self._handlers,
+                )
+            )
+        )
 
     def dispatch(self, method: str, params: dict[str, Any]) -> dict:
         """执行一个已经通过协议层校验的桌面请求。
@@ -60,10 +83,113 @@ class DesktopBridge:
             if not isinstance(materials_dir, str) or not materials_dir.strip():
                 raise ValueError("materials_dir 不能为空")
             return {"project": self._find_project_by_materials(Path(materials_dir))}
+        if method == "jianying.import.start":
+            return self._start_jianying_import(params)
+        if method == "jianying.import.status":
+            return self._get_jianying_import_status(params)
         handler = self._handlers.get(method)
         if handler is None:
             raise ValueError(f"不支持的桌面方法: {method}")
         return handler(**params)
+
+    def _start_jianying_import(self, params: dict[str, Any]) -> dict:
+        """创建后台剪映UI自动化任务，使桌面协议仍可查询状态。
+
+        参数:
+            params: 包含导入包路径、目标草稿名和可选重置标记的请求参数。
+
+        返回:
+            已进入排队状态的桌面导入任务。
+
+        异常:
+            ValueError: 导入包路径或目标草稿名为空时抛出。
+        """
+        package_path = params.get("package_path")
+        project_name = params.get("project_name")
+        reset = params.get("reset", False)
+        if not isinstance(package_path, str) or not package_path.strip():
+            raise ValueError("package_path 不能为空")
+        if not isinstance(project_name, str) or not project_name.strip():
+            raise ValueError("project_name 不能为空")
+        if not isinstance(reset, bool):
+            raise ValueError("reset 必须是布尔值")
+        job_id = f"jianying_{uuid.uuid4().hex}"
+        job = {
+            "id": job_id,
+            "status": "queued",
+            "message": "剪映导入任务已排队",
+            "project_name": project_name.strip(),
+        }
+        with self._jianying_jobs_lock:
+            self._jianying_jobs[job_id] = job
+        self._executor.submit(
+            self._run_jianying_import,
+            job_id,
+            Path(package_path),
+            project_name.strip(),
+            reset,
+        )
+        return job.copy()
+
+    def _run_jianying_import(
+        self, job_id: str, package_path: Path, project_name: str, reset: bool
+    ) -> None:
+        """执行后台剪映导入并记录结构化完成或失败状态。
+
+        参数:
+            job_id: 桌面导入任务ID。
+            package_path: 已生成的剪映导入包目录。
+            project_name: 用户确认的目标剪映草稿名称。
+            reset: 是否丢弃既有导入进度重新执行。
+        """
+        self._update_jianying_job(job_id, status="running", message="正在执行剪映UI自动化")
+        try:
+            result = self._jianying_runner(package_path, project_name, reset=reset)
+        except Exception as error:
+            message = (
+                self._backend._safe_error_message(error)
+                if hasattr(self._backend, "_safe_error_message")
+                else str(error)
+            )
+            self._update_jianying_job(job_id, status="failed", message=message)
+        else:
+            self._update_jianying_job(
+                job_id,
+                status="completed",
+                message="剪映导入完成",
+                result=result,
+            )
+
+    def _update_jianying_job(self, job_id: str, **changes: Any) -> None:
+        """线程安全地更新剪映桌面任务。
+
+        参数:
+            job_id: 待更新的桌面导入任务ID。
+            changes: 待合并到任务记录的状态字段。
+        """
+        with self._jianying_jobs_lock:
+            self._jianying_jobs[job_id].update(changes)
+
+    def _get_jianying_import_status(self, params: dict[str, Any]) -> dict:
+        """查询后台剪映UI自动化任务状态。
+
+        参数:
+            params: 包含桌面导入任务ID的请求参数。
+
+        返回:
+            当前任务状态的副本。
+
+        异常:
+            ValueError: 任务ID为空或不存在时抛出。
+        """
+        job_id = params.get("job_id")
+        if not isinstance(job_id, str) or not job_id.strip():
+            raise ValueError("job_id 不能为空")
+        with self._jianying_jobs_lock:
+            job = self._jianying_jobs.get(job_id)
+            if job is None:
+                raise ValueError(f"剪映导入任务不存在: {job_id}")
+            return job.copy()
 
     def _find_project_by_materials(self, materials_dir: Path) -> dict | None:
         """查找已授权同一素材目录的最新项目，供桌面端复用分析缓存。

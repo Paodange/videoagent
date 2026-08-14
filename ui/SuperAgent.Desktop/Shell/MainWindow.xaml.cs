@@ -21,6 +21,9 @@ public partial class MainWindow : Window
     private string? _currentTaskId;
     private string? _currentProjectId;
     private string? _currentEditId;
+    private string? _preparedJianyingEditId;
+    private string? _preparedJianyingPackage;
+    private string? _preparedJianyingProjectName;
 
     /// <summary>
     /// 初始化桌面主窗口。
@@ -117,7 +120,7 @@ public partial class MainWindow : Window
                 await ReviseEditAsync(message.RootElement);
                 break;
             case "import-jianying":
-                ShowJianyingImportConfirmation(message.RootElement);
+                await RunJianyingImportAsync(message.RootElement);
                 break;
         }
     }
@@ -164,6 +167,9 @@ public partial class MainWindow : Window
                 cancellationToken);
             _currentEditId = revised.RootElement.GetProperty("id").GetString()
                 ?? throw new InvalidOperationException("修订任务未返回剪辑ID");
+            _preparedJianyingEditId = null;
+            _preparedJianyingPackage = null;
+            _preparedJianyingProjectName = null;
 
             PostWorkflowStatus(2, "running", "正在重新渲染修订后的真实预览");
             using var render = await _bridge.InvokeAsync(
@@ -348,6 +354,9 @@ public partial class MainWindow : Window
                 },
                 cancellationToken);
             _currentEditId = edit.RootElement.GetProperty("id").GetString();
+            _preparedJianyingEditId = null;
+            _preparedJianyingPackage = null;
+            _preparedJianyingProjectName = null;
 
             PostWorkflowStatus(2, "running", "正在用FFmpeg渲染真实预览");
             using var render = await _bridge.InvokeAsync(
@@ -455,19 +464,151 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 展示剪映导入确认信息，明确当前剪辑已进入高风险自动化交接节点。
+    /// 生成或复用剪映导入包，经用户明确确认后执行UI自动化并回传结果。
     /// </summary>
     /// <param name="message">包含项目名称等导入上下文的前端消息。</param>
-    private void ShowJianyingImportConfirmation(JsonElement message)
+    /// <returns>用户取消或导入任务完成、失败时结束的任务。</returns>
+    private async Task RunJianyingImportAsync(JsonElement message)
     {
-        var projectName = message.TryGetProperty("projectName", out var nameElement)
-            ? nameElement.GetString()
-            : "SuperAgent 演示项目";
-        MessageBox.Show(
-            $"“{projectName}”已准备完成。\n\n下一阶段将接通现有剪映 10.7 UI 自动化流程。",
-            "准备导入剪映",
-            MessageBoxButton.OK,
-            MessageBoxImage.Information);
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
+        if (_bridge is null)
+        {
+            PostWorkflowFailure("视频处理服务尚未就绪，请重新启动应用");
+            return;
+        }
+
+        try
+        {
+            var editId = GetRequiredString(message, "editId", "缺少待导入的剪辑ID");
+            var projectName = GetRequiredString(message, "projectName", "请输入目标剪映草稿名称");
+            _workflowCancellation = new CancellationTokenSource();
+            var cancellationToken = _workflowCancellation.Token;
+            string packagePath;
+
+            if (_preparedJianyingEditId == editId
+                && _preparedJianyingProjectName == projectName
+                && !string.IsNullOrWhiteSpace(_preparedJianyingPackage))
+            {
+                packagePath = _preparedJianyingPackage;
+                PostWorkflowStatus(3, "running", "正在复用已生成的剪映导入包");
+            }
+            else
+            {
+                PostWorkflowStatus(3, "running", "正在生成剪映10.7 UI自动化导入包");
+                using var export = await _bridge.InvokeAsync(
+                    "edit.export_jianying",
+                    new
+                    {
+                        edit_id = editId,
+                        project_name = projectName,
+                        force_ui_automation = true,
+                    },
+                    cancellationToken);
+                var exportStatus = export.RootElement.GetProperty("status").GetString();
+                if (exportStatus != "completed")
+                {
+                    throw new InvalidOperationException(
+                        export.RootElement.GetProperty("message").GetString()
+                        ?? "剪映导入包生成失败");
+                }
+                var exportResult = export.RootElement.GetProperty("result");
+                packagePath = exportResult.GetProperty("package").GetString()
+                    ?? throw new InvalidOperationException("剪映导出未返回导入包路径");
+                _preparedJianyingEditId = editId;
+                _preparedJianyingProjectName = projectName;
+                _preparedJianyingPackage = packagePath;
+            }
+
+            var confirmed = MessageBox.Show(
+                $"即将通过剪映 10.7 UI 自动化导入到草稿“{projectName}”。\n\n"
+                + "请确认：\n"
+                + $"1. 剪映已打开并停留在草稿“{projectName}”的编辑界面；\n"
+                + "2. 该草稿当前时间线允许被清空；\n"
+                + "3. 重要内容已经备份。\n\n"
+                + "开始后将自动导入视频、原声和字幕并重建时间线，执行中不应操作剪映。是否继续？",
+                "确认清空目标草稿并导入",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning,
+                MessageBoxResult.No);
+            if (confirmed != MessageBoxResult.Yes)
+            {
+                PostWebMessage(new
+                {
+                    type = "jianying-import-cancelled",
+                    message = "已取消剪映导入，生成的导入包已保留",
+                });
+                return;
+            }
+
+            PostWorkflowStatus(3, "running", "正在操作剪映，请勿切换窗口或修改时间线");
+            using var started = await _bridge.InvokeAsync(
+                "jianying.import.start",
+                new { package_path = packagePath, project_name = projectName, reset = false },
+                cancellationToken);
+            var jobId = started.RootElement.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException("剪映导入任务未返回ID");
+            var finalStatus = await WaitForJianyingImportAsync(jobId, cancellationToken);
+            PostWebMessage(new
+            {
+                type = "jianying-import-completed",
+                stage = 3,
+                projectName,
+                message = finalStatus.GetProperty("message").GetString() ?? "剪映导入完成",
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已停止等待剪映导入状态" });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new { type = "jianying-import-failed", message = error.Message });
+        }
+        finally
+        {
+            _workflowCancellation?.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 轮询桌面桥接中的剪映UI自动化后台任务直到结束。
+    /// </summary>
+    /// <param name="jobId">桌面剪映导入任务ID。</param>
+    /// <param name="cancellationToken">窗口关闭时停止等待的令牌。</param>
+    /// <returns>完成状态的独立JSON元素。</returns>
+    /// <exception cref="InvalidOperationException">剪映导入失败或状态异常时抛出。</exception>
+    private async Task<JsonElement> WaitForJianyingImportAsync(
+        string jobId,
+        CancellationToken cancellationToken)
+    {
+        if (_bridge is null)
+        {
+            throw new InvalidOperationException("视频处理服务尚未就绪");
+        }
+        while (true)
+        {
+            using var statusDocument = await _bridge.InvokeAsync(
+                "jianying.import.status",
+                new { job_id = jobId },
+                cancellationToken);
+            var status = statusDocument.RootElement.GetProperty("status").GetString();
+            var message = statusDocument.RootElement.GetProperty("message").GetString()
+                ?? "剪映导入处理中";
+            PostWorkflowStatus(3, status ?? "unknown", message, jobId);
+            if (status == "completed")
+            {
+                return statusDocument.RootElement.Clone();
+            }
+            if (status == "failed")
+            {
+                throw new InvalidOperationException(message);
+            }
+            await Task.Delay(500, cancellationToken);
+        }
     }
 
     /// <summary>
