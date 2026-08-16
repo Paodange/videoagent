@@ -173,6 +173,18 @@ public sealed class DesktopBridgeClient : IAsyncDisposable
             throw new FileNotFoundException("未找到SuperAgent-Bridge.exe或源码项目目录");
         }
 
+        // 源码工作区优先使用已经同步好的虚拟环境入口，避免 uv 启动时因用户缓存
+        // 权限异常而在健康检查前直接退出。
+        var virtualEnvironmentBridge = Path.Combine(
+            directory.FullName,
+            ".venv",
+            "Scripts",
+            "video-agent-desktop-bridge.exe");
+        if (File.Exists(virtualEnvironmentBridge))
+        {
+            return ConfigureStartInfo(virtualEnvironmentBridge, directory.FullName);
+        }
+
         var info = ConfigureStartInfo("uv", directory.FullName);
         info.ArgumentList.Add("run");
         info.ArgumentList.Add("video-agent-desktop-bridge");

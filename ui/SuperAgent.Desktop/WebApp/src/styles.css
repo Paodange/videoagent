@@ -358,11 +358,17 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .generate-action { min-width: 150px; height: 42px; padding: 0 20px; border: 0; border-radius: 8px; color: #fff; background: var(--blue); display: inline-flex; align-items: center; justify-content: center; gap: 8px; font-weight: 750; cursor: pointer; box-shadow: 0 8px 18px rgba(49,85,231,.18); }
 .generate-action.stopping { background: #b9424d; }
 
-.material-workspace-page { height: 100vh; min-height: 0; display: grid; grid-template-rows: 92px 54px minmax(0, 1fr) 66px; overflow: hidden; background: #fff; }
+.material-workspace-page { height: 100vh; min-height: 0; display: grid; grid-template-rows: auto 54px minmax(0, 1fr) 66px; overflow: hidden; background: #fff; }
+.material-workspace-top { min-height: 92px; }
 .material-workspace-header { padding: 20px 30px 14px; display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
 .material-workspace-header h1 { margin: 0 0 4px; font-size: 26px; }
 .material-workspace-header p { margin: 0; color: var(--muted); font-size: 13px; }
 .material-workspace-header > div:last-child { display: flex; gap: 10px; }
+.material-workspace-top > .error-banner { margin: 0 30px 12px; }
+.selected-material-directory { margin: 0 30px 14px; padding: 11px 14px; border: 1px solid #b9e2cf; border-radius: 12px; color: #237a59; background: #f0faf5; display: flex; align-items: center; gap: 11px; }
+.selected-material-directory > span { min-width: 0; flex: 1; display: grid; gap: 2px; }
+.selected-material-directory strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.selected-material-directory small { color: #54806d; font-size: 12px; }
 .workspace-tabs { padding: 0 30px; border-bottom: 1px solid var(--line); display: flex; gap: 28px; }
 .workspace-tabs button { position: relative; padding: 0 8px; border: 0; color: #697286; background: transparent; font-weight: 650; cursor: pointer; }
 .workspace-tabs button.active { color: var(--blue); }

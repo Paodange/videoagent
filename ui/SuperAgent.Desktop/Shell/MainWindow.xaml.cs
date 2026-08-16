@@ -11,10 +11,15 @@ namespace SuperAgent.Desktop;
 /// </summary>
 public partial class MainWindow : Window
 {
+    private static readonly object DesktopLogLock = new();
     private readonly string _mediaRoot = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "SuperAgent",
         "desktop-output");
+    private readonly string _desktopLogPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SuperAgent",
+        "desktop.log");
     private DesktopBridgeClient? _bridge;
     private CancellationTokenSource? _workflowCancellation;
     private string? _materialsPath;
@@ -42,6 +47,7 @@ public partial class MainWindow : Window
     /// <exception cref="DirectoryNotFoundException">发布目录中不存在Web前端资源时抛出。</exception>
     private async void OnWindowLoaded(object sender, RoutedEventArgs e)
     {
+        WriteDesktopLog("window.loaded", "开始初始化桌面窗口");
         var webRoot = Path.Combine(AppContext.BaseDirectory, "web");
         if (!Directory.Exists(webRoot))
         {
@@ -65,10 +71,12 @@ public partial class MainWindow : Window
         {
             _bridge = DesktopBridgeClient.CreateDefault();
             await _bridge.StartAsync();
+            WriteDesktopLog("bridge.ready", "桌面桥接健康检查通过");
             await LoadModelSettingsAsync();
         }
         catch (Exception error)
         {
+            WriteDesktopLog("bridge.failed", error.GetType().Name);
             PostWebMessage(new
             {
                 type = "bridge-unavailable",
@@ -256,6 +264,7 @@ public partial class MainWindow : Window
         };
         if (dialog.ShowDialog(this) != true)
         {
+            WriteDesktopLog("materials.cancelled", "用户取消选择素材目录");
             return;
         }
         if (_bridge is null)
@@ -265,27 +274,37 @@ public partial class MainWindow : Window
         }
         try
         {
+            WriteDesktopLog("materials.authorizing", "开始授权用户选择的素材目录");
+            PostWebMessage(new
+            {
+                type = "materials-selection-started",
+                name = Path.GetFileName(dialog.FolderName),
+            });
             // 原生文件夹选择只代表用户意图，还必须同步TrialConfig后才能创建项目。
             using var _ = await _bridge.InvokeAsync(
                 "config.authorize_workspace",
                 new { materials_dir = dialog.FolderName, output_dir = _mediaRoot });
             _materialsPath = dialog.FolderName;
-            Browser.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                "materials.superagent.local",
-                dialog.FolderName,
-                CoreWebView2HostResourceAccessKind.Allow);
             _currentProjectId = null;
             _currentEditId = null;
             _currentNarrativePlanId = null;
+            // 先回传已授权状态，避免媒体虚拟目录映射异常时让用户误以为选择无效。
             PostWebMessage(new
             {
                 type = "materials-selected",
                 path = dialog.FolderName,
                 name = Path.GetFileName(dialog.FolderName),
             });
+            WriteDesktopLog("materials.authorized", "素材目录授权完成并已回传前端");
+            Browser.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                "materials.superagent.local",
+                dialog.FolderName,
+                CoreWebView2HostResourceAccessKind.Allow);
+            WriteDesktopLog("materials.mapping.ready", "素材媒体虚拟目录映射完成");
         }
         catch (Exception error)
         {
+            WriteDesktopLog("materials.failed", error.GetType().Name);
             PostWorkflowFailure($"素材目录授权失败：{error.Message}");
         }
     }
@@ -1541,6 +1560,28 @@ public partial class MainWindow : Window
         if (Browser.CoreWebView2 is not null)
         {
             Browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(payload));
+        }
+    }
+
+    /// <summary>
+    /// 追加不含凭据和完整素材路径的桌面诊断事件，日志失败时不影响主流程。
+    /// </summary>
+    /// <param name="eventName">稳定的诊断事件名称。</param>
+    /// <param name="message">不含敏感信息的简短事件说明。</param>
+    private void WriteDesktopLog(string eventName, string message)
+    {
+        try
+        {
+            var line = $"{DateTimeOffset.Now:O}\t{eventName}\t{message}{Environment.NewLine}";
+            lock (DesktopLogLock)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_desktopLogPath)!);
+                File.AppendAllText(_desktopLogPath, line);
+            }
+        }
+        catch (Exception)
+        {
+            // 诊断日志不可写时保持桌面主流程可用。
         }
     }
 
