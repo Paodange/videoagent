@@ -26,10 +26,10 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 
 - `choose-materials`：打开 Windows 素材文件夹选择器。
 - `open-material`：重新选择素材目录。
-- `start-generation`：执行扫描、转录和待确认叙事方案生成。
+- `start-generation`：执行扫描、转录和待确认叙事方案生成；已确认的 `constraints` 会同时参与素材建议和叙事规划。
 - `complete-requirements`：使用已保存文本模型补全结构化创作约束，用户确认前不修改当前输入。
 - `continue-with-creation-settings`：确认或跳过素材创作建议后，使用最终主题、时长和叙事方式生成方案。
-- `regenerate-narrative`：复用已分析文案重新生成叙事方案。
+- `regenerate-narrative`：复用已分析文案，并引用上一版方案生成不同候选或不同结构的备选叙事。
 - `confirm-narrative-plan`：确认方案后创建时间线并渲染预览。
 - `cancel-generation`：取消当前可取消的视频处理任务。
 - `revise-edit`：提交删除、移动或裁剪操作，并同步字幕和重新渲染预览。
@@ -46,6 +46,9 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 - API Key 当前按 P0.1 决策保存在 `%LOCALAPPDATA%\SuperAgent\config.json`，WebView2 只接收“已配置”状态，不接收Key原文。
 - AI 只能引用服务端提供的完整句候选ID；用户确认前不创建视频时间线。
 - 素材创作建议只接收本地校验后的字幕摘录，并限制候选数量和总字符数；AI补全与素材建议都必须经用户确认后采用。
+- 用户采用的AI补充约束会显示在主界面，并随首次规划、素材建议和备选规划传给后端；用户可随时清除。
+- 文本模型默认请求超时为120秒，可通过 `VIDEO_AGENT_MODEL_TIMEOUT_SECONDS` 覆盖。需求补全、素材建议和叙事规划会持久化不包含提示词、字幕或凭据的调用状态、耗时和候选数量。
+- 界面明确区分AI叙事与规则降级；规则降级不会再显示成“AI已生成”。“生成不同方案”会把上一版候选ID和备选序号传给模型。
 - “必须使用AI”开启后，模型缺失或调用失败会停止，不执行规则降级。
 - 剪映 10.7 强制使用“导入包 + UI 自动化”，不直接写入加密草稿。
 - 用户拒绝确认时保留导入包，不操作剪映；再次确认可复用该导入包。
