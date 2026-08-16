@@ -2,7 +2,7 @@
 
 该演示版采用 WPF + WebView2：WPF 负责桌面窗口、文件夹授权、Python 服务编排和剪映 UI 自动化，React 前端负责自然语言创作、真实任务进度、预览和片段修订。
 
-当前 P0.2 已形成分阶段真实闭环：配置并测试 OpenAI-compatible 文本模型、选择素材后独立扫描内容指纹、用户确认后执行普通话转录分析、查看逐素材状态、由 AI 基于真实字幕补全需求并推荐创作方向、确认设置后独立生成叙事方案、用户确认后创建逻辑粗剪、FFmpeg 真实预览、片段删除/移动/裁剪、字幕同步修订，以及经用户确认后的剪映 10.7 UI 自动化导入。视频片段和对应原声以独立媒体导入，进入剪映后仍可继续精修；相同内容在改名、复制或跨项目后可复用分析缓存。
+当前 P0.4 已形成对话式真实闭环：配置并测试 OpenAI-compatible 文本模型、选择素材、点击一次“生成视频”，宿主随后自动扫描内容指纹、复用缓存、分析未完成的普通话素材、基于可信字幕生成创作建议和叙事方案、保护完整句并去重、创建逻辑粗剪与 FFmpeg 真实预览。对话页实时展示当前阶段、逐素材进度、文件名和耗时；素材工作区支持原视频查看、逐句文案校正、允许/优先/禁止使用偏好、片段删除/移动/裁剪、字幕同步修订，以及经用户确认后的剪映 10.7 UI 自动化导入。相同内容在改名、复制或跨项目后仍可复用自动分析缓存，人工校正只属于当前项目。
 
 ## 目录
 
@@ -26,12 +26,11 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 
 - `choose-materials`：打开 Windows 素材文件夹选择器。
 - `open-material`：重新选择素材目录。
-- `analyze-materials`：对已扫描素材执行独立转录与片段分析，不生成视频。
-- `start-generation`：在分析完成后，基于真实字幕生成待确认的创作建议，不重复扫描或转录。
+- `start-generation`：统一执行扫描、缓存复用、自动分析、创作建议、叙事规划、完整句选段、去重、剪辑创建和预览渲染。
+- `load-material-workspace`：读取当前项目逐素材状态和可人工校正的逐句转录。
+- `update-transcript-span`：保存或恢复单句人工校正文案，并设置允许、优先或禁止使用偏好。
 - `complete-requirements`：先读取真实字幕创作建议，再使用已保存文本模型补全结构化创作约束；用户确认前不修改当前输入。
-- `continue-with-creation-settings`：确认或跳过素材创作建议后，使用最终主题、时长和叙事方式生成方案。
 - `regenerate-narrative`：复用已分析文案，并引用上一版方案生成不同候选或不同结构的备选叙事。
-- `confirm-narrative-plan`：确认方案后创建时间线并渲染预览。
 - `cancel-generation`：取消当前可取消的视频处理任务。
 - `revise-edit`：提交删除、移动或裁剪操作，并同步字幕和重新渲染预览。
 - `import-jianying`：生成确定性导入包，经高风险确认后执行剪映 10.7 UI 自动化。
@@ -39,7 +38,7 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 - `test-model-settings`：使用尚未保存的参数测试模型连接。
 - `save-model-settings`：保存文本模型、语音识别和AI降级策略。
 
-宿主会返回 `materials-selected`、`materials-scanned`、`material-analysis-ready`、带 `progress/current/total/phase` 的 `workflow-status`、`requirements-completed`、`creation-suggestions-ready`、`narrative-plan-ready`、`generation-completed`、`revision-completed`、`model-settings-*`、`jianying-import-completed` 及对应失败或取消消息。剪映导入开始前必须输入当前已打开的目标草稿名称，并在原生警告框确认允许清空该草稿时间线；自动化执行期间不应操作剪映。
+宿主会返回 `materials-selected`、带 `progress/current/total/phase` 的 `workflow-status`、`material-workspace-loaded`、`transcript-span-updated`、`requirements-completed`、`generation-completed`、`revision-completed`、`model-settings-*`、`jianying-import-completed` 及对应失败或取消消息。剪映导入开始前必须输入当前已打开的目标草稿名称，并在原生警告框确认允许清空该草稿时间线；自动化执行期间不应操作剪映。
 
 ## P0 安全边界
 
