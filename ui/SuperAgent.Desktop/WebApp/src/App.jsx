@@ -30,6 +30,7 @@ import {
   X,
 } from "@phosphor-icons/react";
 import { durationToMilliseconds, millisecondsToDurationInput, normalizeCreativeConstraints } from "./creation-options.js";
+import { postHostMessage } from "./host-bridge.js";
 
 const initialPrompt = "";
 const stages = ["扫描素材", "分析素材", "创作方案", "预览", "导入剪映"];
@@ -41,16 +42,6 @@ const providerPresets = {
   custom: {},
   none: { mode: "offline", base_url: "", model: "" },
 };
-
-/**
- * 向WPF宿主发送原生能力或视频工作流请求。
- * @param {string} type 原生能力的消息类型。
- * @param {Record<string, unknown>} payload 传给桌面宿主的业务上下文。
- * @returns {void}
- */
-function postHostMessage(type, payload = {}) {
-  window.chrome?.webview?.postMessage({ type, ...payload });
-}
 
 /**
  * 把毫秒格式化为用户可读的秒数。
@@ -466,10 +457,10 @@ function TranscriptSpanRow({ span, busy, onSave }) {
 
 /**
  * 渲染素材检查、转录校正和成片片段编辑工作区。
- * @param {Record<string, unknown>} props 素材、转录、预览、剪辑状态及操作回调。
+ * @param {{analysisStatus: Record<string, unknown> | null, transcripts: Record<string, unknown>, transcriptBusy: boolean, transcriptMessage: string, edit: Record<string, unknown> | null, previewUrl: string, generating: boolean, importing: boolean, jianyingProjectName: string, error: string, onDismissError: () => void, onJianyingProjectNameChange: (value: string) => void, onNavigate: (page: string) => void, onChooseMaterials: () => void, onRevise: (reason: string, operation: Record<string, unknown>) => void, onUpdateTranscript: (materialId: string, spanIndex: number, correctedText: string | null, selectionPreference: string) => void, onImportJianying: () => void}} props 素材、转录、预览、剪辑状态、错误信息及操作回调。
  * @returns {JSX.Element} 三页签素材工作区。
  */
-function MaterialWorkspacePage({ analysisStatus, transcripts, transcriptBusy, transcriptMessage, edit, previewUrl, generating, importing, jianyingProjectName, onJianyingProjectNameChange, onNavigate, onChooseMaterials, onRevise, onUpdateTranscript, onImportJianying }) {
+function MaterialWorkspacePage({ analysisStatus, transcripts, transcriptBusy, transcriptMessage, edit, previewUrl, generating, importing, jianyingProjectName, error, onDismissError, onJianyingProjectNameChange, onNavigate, onChooseMaterials, onRevise, onUpdateTranscript, onImportJianying }) {
   const [tab, setTab] = useState("materials");
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
@@ -479,7 +470,7 @@ function MaterialWorkspacePage({ analysisStatus, transcripts, transcriptBusy, tr
   const selectedTranscript = transcripts?.materials?.find((item) => item.material_id === selected?.material_id) ?? null;
   const visibleItems = items.filter((item) => (filter === "all" || item.status === filter) && item.relative_path.toLowerCase().includes(query.trim().toLowerCase()));
   useEffect(() => { if (!selectedId && items[0]) setSelectedId(items[0].material_id); }, [items, selectedId]);
-  return <section className="material-workspace-page"><header className="material-workspace-header"><div><h1>素材工作区</h1><p>检查素材、修正文案和微调生成结果</p></div><div><button className="outline-action" onClick={onChooseMaterials}><Plus />添加素材</button><button className="outline-action" onClick={() => onNavigate("create")}><ArrowRight />返回 AI 创作</button></div></header><nav className="workspace-tabs" aria-label="素材工作区页签">{[["materials", `素材（${items.length}）`], ["transcript", "转录文案"], ["result", "成片与片段"]].map(([id, label]) => <button className={tab === id ? "active" : ""} key={id} onClick={() => setTab(id)}>{label}</button>)}</nav>
+  return <section className="material-workspace-page"><header className="material-workspace-header"><div><h1>素材工作区</h1><p>检查素材、修正文案和微调生成结果</p></div><div><button className="outline-action" onClick={onChooseMaterials}><Plus />添加素材</button><button className="outline-action" onClick={() => onNavigate("create")}><ArrowRight />返回 AI 创作</button></div></header>{error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={onDismissError}><X /></button></div>}<nav className="workspace-tabs" aria-label="素材工作区页签">{[["materials", `素材（${items.length}）`], ["transcript", "转录文案"], ["result", "成片与片段"]].map(([id, label]) => <button className={tab === id ? "active" : ""} key={id} onClick={() => setTab(id)}>{label}</button>)}</nav>
     {tab === "materials" && <div className="materials-layout"><section className="material-browser"><div className="material-tools"><label><MagnifyingGlass /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索素材文件名" /></label><div>{[["all", "全部"], ["completed", "已分析"], ["needs_analysis", "待分析"], ["failed", "失败"]].map(([id, label]) => <button className={filter === id ? "active" : ""} key={id} onClick={() => setFilter(id)}>{label}</button>)}</div></div><div className="material-table"><div className="material-table-head"><span>文件名</span><span>时长</span><span>状态</span></div>{visibleItems.length ? visibleItems.map((item) => <button className={selected?.material_id === item.material_id ? "material-table-row selected" : "material-table-row"} key={item.material_id} onClick={() => setSelectedId(item.material_id)}><span className="material-thumb"><VideoCamera /></span><span><strong>{item.relative_path}</strong><small>{item.sentence_or_span_count} 条逐句文本{item.cache_hit ? " · 缓存复用" : ""}</small></span><span>{formatSeconds(item.duration_ms)}</span><span className={`material-state ${item.status}`}>{item.status === "completed" ? "已分析" : item.status === "failed" ? "分析失败" : item.status === "cached" ? "可复用" : "待分析"}</span></button>) : <div className="workspace-empty"><FolderOpen /><strong>还没有可展示的素材</strong><span>选择素材后，点击生成视频会自动扫描和分析。</span></div>}</div></section><aside className="material-detail">{selected ? <><video className="material-video" src={materialMediaUrl(selected.relative_path)} controls preload="metadata">当前系统无法播放原素材。</video><section><h3>素材信息</h3><dl><div><dt>时长</dt><dd>{formatSeconds(selected.duration_ms)}</dd></div><div><dt>分析状态</dt><dd>{selected.status}</dd></div><div><dt>逐句文本</dt><dd>{selected.sentence_or_span_count} 条</dd></div><div><dt>缓存</dt><dd>{selected.cache_hit ? "已复用" : "本项目分析"}</dd></div></dl></section><section className="transcript-preview"><h3>逐句转录</h3><p>{selectedTranscript?.spans?.[0]?.text ?? "当前素材还没有可靠逐句转录。"}</p><button onClick={() => setTab("transcript")}>打开转录文案<ArrowRight /></button></section></> : <div className="workspace-empty"><VideoCamera /><strong>选择一个素材查看详情</strong></div>}</aside></div>}
     {tab === "transcript" && <div className="transcript-workspace"><aside><h3>选择素材</h3>{items.map((item) => <button className={selected?.material_id === item.material_id ? "active" : ""} key={item.material_id} onClick={() => setSelectedId(item.material_id)}><ClosedCaptioning /><span><strong>{item.relative_path}</strong><small>{item.sentence_or_span_count} 条逐句文本</small></span></button>)}</aside><section>{selectedTranscript ? <><header><div><h2>{selectedTranscript.relative_path}</h2><p>修改文字不会改变原视频声音和该句时间范围。</p></div>{transcriptMessage && <span>{transcriptMessage}</span>}</header><video src={materialMediaUrl(selectedTranscript.relative_path)} controls preload="metadata">当前系统无法播放原素材。</video><div className="transcript-list">{selectedTranscript.spans.map((span) => <TranscriptSpanRow key={span.span_index} span={span} busy={transcriptBusy} onSave={(current, correctedText, preference) => onUpdateTranscript(selectedTranscript.material_id, current.span_index, correctedText, preference)} />)}</div></> : <div className="workspace-placeholder"><ClosedCaptioning /><h2>没有可靠逐句转录</h2><p>返回 AI 创作并生成一次视频，系统会自动分析未处理素材。</p></div>}</section></div>}
     {tab === "result" && <div className="result-workspace"><section><VideoPreview previewUrl={previewUrl} subtitleCount={getSubtitleClips(edit).length} /></section><ClipEditor edit={edit} busy={generating || importing} onRevise={onRevise} />{edit ? <div className="jianying-import-bar"><label>剪映 10.7 目标草稿<input value={jianyingProjectName} maxLength={80} disabled={importing} onChange={(event) => onJianyingProjectNameChange(event.target.value)} placeholder="请输入当前已打开的草稿名称" /></label><button disabled={importing || generating} onClick={onImportJianying}><VideoCamera />{importing ? "正在导入剪映" : "通过 UI 自动化导入剪映"}</button></div> : <div className="workspace-placeholder"><VideoCamera /><h2>尚未生成成片</h2><p>返回 AI 创作并点击“生成视频”，完成后可在这里裁剪、移动或删除片段。</p></div>}</div>}
@@ -611,8 +602,15 @@ export function App() {
     postHostMessage("import-jianying", { projectName: jianyingProjectName.trim(), editId: edit.id });
   };
 
-  /** 请求WPF宿主打开素材选择器。 */
-  const handleChooseMaterials = () => postHostMessage("choose-materials");
+  /**
+   * 请求 WPF 宿主打开素材选择器，并在普通浏览器预览中给出明确说明。
+   * @returns {void}
+   */
+  const handleChooseMaterials = () => {
+    if (!postHostMessage("choose-materials")) {
+      setError("当前是浏览器预览，无法访问本机文件夹。请启动 WPF 桌面版后再选择素材。");
+    }
+  };
 
   /** 调用已配置文本模型生成待确认的结构化创作约束。 */
   const handleOptimize = () => {
@@ -703,5 +701,5 @@ export function App() {
    */
   const handleNavigate = (target) => { setActiveNav(target); if (target === "settings") postHostMessage("load-model-settings"); if (target === "materials") postHostMessage("load-material-workspace"); };
 
-  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace workspace-new">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : activeNav === "materials" ? <MaterialWorkspacePage analysisStatus={analysisStatus} transcripts={transcripts} transcriptBusy={transcriptBusy} transcriptMessage={transcriptMessage} edit={edit} previewUrl={previewUrl} generating={generating} importing={importing} jianyingProjectName={jianyingProjectName} onJianyingProjectNameChange={setJianyingProjectName} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onRevise={handleRevise} onUpdateTranscript={handleUpdateTranscript} onImportJianying={handleImportJianying} /> : <AgentCreationPage modelSettings={modelSettings} prompt={prompt} setPrompt={setPrompt} theme={theme} setTheme={setTheme} duration={duration} setDuration={setDuration} narrative={narrative} setNarrative={setNarrative} creativeConstraints={creativeConstraints} setCreativeConstraints={setCreativeConstraints} materials={materials} materialSummary={materialSummary} workflowMessage={workflowMessage} materialProgress={materialProgress} generating={generating} edit={edit} previewUrl={previewUrl} activePhase={activePhase} workflowStartedAt={workflowStartedAt} error={error} setError={setError} completingRequirements={completingRequirements} analysisReady={analysisReady} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onGenerate={handleGenerate} onOptimize={handleOptimize} />}</main>{requirementCompletion && <RequirementCompletionDialog {...requirementCompletion} onApply={applyRequirementCompletion} onClose={() => setRequirementCompletion(null)} />}</div>;
+  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace workspace-new">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : activeNav === "materials" ? <MaterialWorkspacePage analysisStatus={analysisStatus} transcripts={transcripts} transcriptBusy={transcriptBusy} transcriptMessage={transcriptMessage} edit={edit} previewUrl={previewUrl} generating={generating} importing={importing} jianyingProjectName={jianyingProjectName} error={error} onDismissError={() => setError("")} onJianyingProjectNameChange={setJianyingProjectName} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onRevise={handleRevise} onUpdateTranscript={handleUpdateTranscript} onImportJianying={handleImportJianying} /> : <AgentCreationPage modelSettings={modelSettings} prompt={prompt} setPrompt={setPrompt} theme={theme} setTheme={setTheme} duration={duration} setDuration={setDuration} narrative={narrative} setNarrative={setNarrative} creativeConstraints={creativeConstraints} setCreativeConstraints={setCreativeConstraints} materials={materials} materialSummary={materialSummary} workflowMessage={workflowMessage} materialProgress={materialProgress} generating={generating} edit={edit} previewUrl={previewUrl} activePhase={activePhase} workflowStartedAt={workflowStartedAt} error={error} setError={setError} completingRequirements={completingRequirements} analysisReady={analysisReady} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onGenerate={handleGenerate} onOptimize={handleOptimize} />}</main>{requirementCompletion && <RequirementCompletionDialog {...requirementCompletion} onApply={applyRequirementCompletion} onClose={() => setRequirementCompletion(null)} />}</div>;
 }
