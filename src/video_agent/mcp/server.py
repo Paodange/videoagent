@@ -7,6 +7,7 @@ from hashlib import sha256
 from ipaddress import ip_address
 from pathlib import Path
 from threading import RLock
+from time import monotonic
 from typing import Callable
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -2313,6 +2314,8 @@ def _model_logical_plan(
     requirement: str,
     target_duration_ms: int,
     gateway: OpenAICompatibleModelGateway,
+    previous_passage_ids: list[str] | None = None,
+    variation_index: int = 0,
 ) -> LogicalEditPlan:
     """使用严格模型协议构建并再次校验逻辑口播计划。
 
@@ -2321,6 +2324,8 @@ def _model_logical_plan(
         requirement: 用户的自然语言成片需求。
         target_duration_ms: 目标成片时长，单位毫秒。
         gateway: 已授权的 OpenAI-compatible 模型网关。
+        previous_passage_ids: 上一版方案已选择的可信候选ID。
+        variation_index: 从零开始的方案序号。
 
     返回:
         仅引用可信候选且通过本地硬约束校验的逻辑计划。
@@ -2343,6 +2348,8 @@ def _model_logical_plan(
             }
             for item in deduplicated.passages
         ],
+        previous_passage_ids=previous_passage_ids,
+        variation_index=variation_index,
     )
     selected = [passage_by_id[item["passage_id"]] for item in result["slots"]]
     validate_passage_sequence(selected)
@@ -2411,6 +2418,7 @@ def edit_plan_logical(
     target_duration_ms: int = 60000,
     max_passage_duration_ms: int = 15000,
     require_model: bool | None = None,
+    previous_plan_id: str | None = None,
 ) -> dict:
     """根据完整转录生成可确认的AI或规则叙事方案，但不创建剪辑。
 
@@ -2420,6 +2428,7 @@ def edit_plan_logical(
         target_duration_ms: 目标成片时长，单位毫秒；完整句保护优先于目标时长。
         max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
         require_model: 是否强制使用AI；为空时读取桌面模型策略。
+        previous_plan_id: 需要生成不同备选方案时引用的上一版方案ID。
 
     返回:
         包含规划方式、叙事槽位、原文、理由和限制的待确认方案。
@@ -2431,8 +2440,34 @@ def edit_plan_logical(
     project, _, _, sentences, passages = _load_logical_context(
         project_id, requirement, target_duration_ms, max_passage_duration_ms
     )
-    plan, planning_method, fallback_reason = _build_logical_plan(
-        passages, requirement.strip(), target_duration_ms, require_model
+    candidate_fingerprint = _logical_candidate_fingerprint(passages)
+    previous_passage_ids: list[str] = []
+    variation_index = 0
+    if previous_plan_id is not None:
+        previous = _read("narrative_plans", previous_plan_id)
+        if previous.get("project_id") != project_id:
+            raise ValueError("上一版叙事方案不属于当前项目")
+        if previous.get("candidate_fingerprint") != candidate_fingerprint:
+            raise ValueError("上一版叙事方案的素材转录已经变化")
+        previous_passage_ids = [
+            item["passage_id"] for item in previous.get("slots", [])
+        ]
+        previous_variation = previous.get("variation_index", 0)
+        if (
+            isinstance(previous_variation, bool)
+            or not isinstance(previous_variation, int)
+            or previous_variation < 0
+        ):
+            raise ValueError("上一版叙事方案的备选序号不可信")
+        variation_index = previous_variation + 1
+    plan, planning_method, fallback_reason, model_call = _build_logical_plan(
+        passages,
+        requirement.strip(),
+        target_duration_ms,
+        require_model,
+        project_id=project_id,
+        previous_passage_ids=previous_passage_ids,
+        variation_index=variation_index,
     )
     passage_by_id = {item.id: item for item in passages}
     slots = []
@@ -2461,6 +2496,9 @@ def edit_plan_logical(
         "max_passage_duration_ms": max_passage_duration_ms,
         "planning_method": planning_method,
         "fallback_reason": fallback_reason,
+        "previous_plan_id": previous_plan_id,
+        "variation_index": variation_index,
+        "model_call": model_call,
         "candidate_count": len(passages),
         "sentence_count": len(sentences),
         "slots": slots,
@@ -2468,7 +2506,7 @@ def edit_plan_logical(
         "reshoot_suggestions": list(plan.reshoot_suggestions),
         "limitations": list(plan.limitations),
         "logical_plan": plan.model_dump(mode="json"),
-        "candidate_fingerprint": _logical_candidate_fingerprint(passages),
+        "candidate_fingerprint": candidate_fingerprint,
         "created_at": _now(),
         "updated_at": _now(),
     }
@@ -2522,18 +2560,38 @@ def project_suggest_creation(
         character_count += len(passage.text)
     if not excerpts:
         raise ValueError("没有可供AI建议使用的可信字幕摘录")
-    suggestion = gateway.suggest_creation(
-        requirement.strip(),
-        {
-            "theme": theme.strip(),
-            "target_duration_ms": target_duration_ms,
-            "narrative": narrative.strip(),
-        },
-        excerpts,
+    started = monotonic()
+    try:
+        suggestion = gateway.suggest_creation(
+            requirement.strip(),
+            {
+                "theme": theme.strip(),
+                "target_duration_ms": target_duration_ms,
+                "narrative": narrative.strip(),
+            },
+            excerpts,
+        )
+    except Exception as error:
+        _record_model_call(
+            "creation_suggestion",
+            "failed",
+            started,
+            project_id=project_id,
+            error=error,
+            candidate_count=len(excerpts),
+        )
+        raise
+    model_call = _record_model_call(
+        "creation_suggestion",
+        "succeeded",
+        started,
+        project_id=project_id,
+        candidate_count=len(excerpts),
     )
     return {
         **suggestion,
         "source_candidate_count": len(excerpts),
+        "model_call": model_call,
     }
 
 
@@ -2609,8 +2667,12 @@ def edit_create_logical(
     project, materials_dir, material_by_id, sentences, passages = _load_logical_context(
         project_id, requirement, target_duration_ms, max_passage_duration_ms
     )
-    plan, planning_method, fallback_reason = _build_logical_plan(
-        passages, requirement.strip(), target_duration_ms, require_model
+    plan, planning_method, fallback_reason, _ = _build_logical_plan(
+        passages,
+        requirement.strip(),
+        target_duration_ms,
+        require_model,
+        project_id=project_id,
     )
     return _create_logical_edit_record(
         project,
@@ -2682,7 +2744,11 @@ def _build_logical_plan(
     requirement: str,
     target_duration_ms: int,
     require_model: bool | None,
-) -> tuple[LogicalEditPlan, str, str | None]:
+    *,
+    project_id: str,
+    previous_passage_ids: list[str] | None = None,
+    variation_index: int = 0,
+) -> tuple[LogicalEditPlan, str, str | None, dict]:
     """按模型策略生成逻辑叙事计划，并在允许时提供确定性降级。
 
     参数:
@@ -2690,9 +2756,12 @@ def _build_logical_plan(
         requirement: 用户自然语言需求。
         target_duration_ms: 目标成片时长，单位毫秒。
         require_model: 是否强制使用AI；为空时读取桌面环境策略。
+        project_id: 用于脱敏调用审计的项目ID。
+        previous_passage_ids: 上一版方案已选择的可信候选ID。
+        variation_index: 从零开始的方案序号。
 
     返回:
-        叙事计划、规划方式和可选降级原因。
+        叙事计划、规划方式、可选降级原因和脱敏模型调用审计。
 
     异常:
         ValueError: AI被强制要求但未配置或调用失败时抛出。
@@ -2707,13 +2776,34 @@ def _build_logical_plan(
     except Exception as error:
         gateway, model_denial = None, f"{type(error).__name__}: {_safe_error_message(error)}"
     if gateway is not None:
+        started = monotonic()
         try:
             plan = _model_logical_plan(
-                passages, requirement.strip(), target_duration_ms, gateway
+                passages,
+                requirement.strip(),
+                target_duration_ms,
+                gateway,
+                previous_passage_ids,
+                variation_index,
             )
             planning_method = "model_narrative"
             fallback_reason = None
+            model_call = _record_model_call(
+                "narrative_plan",
+                "succeeded",
+                started,
+                project_id=project_id,
+                candidate_count=len(passages),
+            )
         except Exception as error:
+            model_call = _record_model_call(
+                "narrative_plan",
+                "failed",
+                started,
+                project_id=project_id,
+                error=error,
+                candidate_count=len(passages),
+            )
             if ai_required:
                 raise ValueError(
                     f"AI叙事规划失败，已禁止规则降级: {_safe_error_message(error)}"
@@ -2724,6 +2814,14 @@ def _build_logical_plan(
             planning_method = "deterministic_fallback"
             fallback_reason = f"{type(error).__name__}: {_safe_error_message(error)}"
     else:
+        model_call = _record_model_call(
+            "narrative_plan",
+            "unavailable",
+            monotonic(),
+            project_id=project_id,
+            detail=model_denial or "模型网关未配置",
+            candidate_count=len(passages),
+        )
         if ai_required:
             raise ValueError(f"AI叙事规划不可用: {model_denial or '模型网关未配置'}")
         plan = build_deterministic_narrative_plan(
@@ -2731,7 +2829,49 @@ def _build_logical_plan(
         )
         planning_method = "deterministic_fallback"
         fallback_reason = model_denial or "模型网关未配置"
-    return plan, planning_method, fallback_reason
+    return plan, planning_method, fallback_reason, model_call
+
+
+def _record_model_call(
+    operation: str,
+    status: str,
+    started: float,
+    *,
+    project_id: str | None = None,
+    error: Exception | None = None,
+    detail: str | None = None,
+    candidate_count: int | None = None,
+) -> dict:
+    """持久化不包含提示词、字幕和凭据的模型调用审计。
+
+    参数:
+        operation: 模型调用业务类型。
+        status: succeeded、failed或unavailable。
+        started: 使用单调时钟记录的调用开始时间。
+        project_id: 可选的关联项目ID。
+        error: 可选的模型调用异常。
+        detail: 可选的不可用原因。
+        candidate_count: 可选的可信候选数量。
+
+    返回:
+        已持久化的脱敏审计记录。
+    """
+    record = {
+        "id": f"model_call_{uuid4().hex}",
+        "operation": operation,
+        "status": status,
+        "project_id": project_id,
+        "model": os.environ.get("VIDEO_AGENT_MODEL", "") or None,
+        "elapsed_ms": max(0, round((monotonic() - started) * 1000)),
+        "candidate_count": candidate_count,
+        "detail": (
+            f"{type(error).__name__}: {_safe_error_message(error)}"
+            if error is not None
+            else detail
+        ),
+        "created_at": _now(),
+    }
+    return _write("model_calls", record)
 
 
 def _logical_candidate_fingerprint(passages: list[SpeechPassage]) -> str:

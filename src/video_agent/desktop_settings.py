@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import UTC, datetime
+from time import monotonic
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from video_agent.models.gateway import ModelGatewayConfig, OpenAICompatibleModelGateway
 from video_agent.runtime import (
@@ -12,6 +15,8 @@ from video_agent.runtime import (
     load_desktop_config,
     save_desktop_config,
 )
+from video_agent.security import redact
+from video_agent.storage import SQLiteRecordStore
 
 
 _MODES = {"offline", "local_model", "cloud_model"}
@@ -186,9 +191,57 @@ def complete_desktop_requirements(
             api_key=config.model_api_key,
         )
     )
-    return gateway.complete_requirements(
-        values[0], values[1], target_duration_ms, values[2]
-    )
+    started = monotonic()
+    try:
+        proposal = gateway.complete_requirements(
+            values[0], values[1], target_duration_ms, values[2]
+        )
+    except Exception as error:
+        _record_desktop_model_call(
+            "requirement_completion", "failed", config.model, started, error
+        )
+        raise
+    return {
+        **proposal,
+        "model_call": _record_desktop_model_call(
+            "requirement_completion", "succeeded", config.model, started
+        ),
+    }
+
+
+def _record_desktop_model_call(
+    operation: str,
+    status: str,
+    model: str | None,
+    started: float,
+    error: Exception | None = None,
+) -> dict[str, Any]:
+    """持久化桌面模型调用的脱敏审计记录。
+
+    参数:
+        operation: 模型调用业务类型。
+        status: succeeded或failed。
+        model: 已配置的模型名称。
+        started: 使用单调时钟记录的调用开始时间。
+        error: 可选的模型调用异常。
+
+    返回:
+        不包含提示词、素材文本和凭据的审计记录。
+    """
+    record = {
+        "id": f"model_call_{uuid4().hex}",
+        "operation": operation,
+        "status": status,
+        "project_id": None,
+        "model": model,
+        "elapsed_ms": max(0, round((monotonic() - started) * 1000)),
+        "candidate_count": None,
+        "detail": (
+            str(redact(f"{type(error).__name__}: {error}")) if error else None
+        ),
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    return SQLiteRecordStore(app_data_dir() / "data").write("model_calls", record)
 
 
 def _default_config() -> DesktopConfig:

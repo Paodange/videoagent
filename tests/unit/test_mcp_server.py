@@ -43,6 +43,8 @@ class _FakeSemanticGateway:
 class _FakeNarrativeGateway:
     """提供逻辑叙事集成测试使用的固定结构化方案。"""
 
+    calls: list[dict] = []
+
     def __init__(self, config) -> None:
         """初始化假叙事模型网关。
 
@@ -51,7 +53,12 @@ class _FakeNarrativeGateway:
         """
 
     def plan_narrative(
-        self, requirement: str, target_duration_ms: int, candidates: list[dict]
+        self,
+        requirement: str,
+        target_duration_ms: int,
+        candidates: list[dict],
+        previous_passage_ids: list[str] | None = None,
+        variation_index: int = 0,
     ) -> dict:
         """选择首尾候选构成开场和结论。
 
@@ -59,10 +66,18 @@ class _FakeNarrativeGateway:
             requirement: 用户成片需求。
             target_duration_ms: 目标成片时长，单位毫秒。
             candidates: 服务端提供的可信完整句候选。
+            previous_passage_ids: 上一版方案候选ID。
+            variation_index: 当前备选方案序号。
 
         返回:
             仅引用候选ID的固定叙事方案。
         """
+        self.calls.append(
+            {
+                "previous_passage_ids": previous_passage_ids,
+                "variation_index": variation_index,
+            }
+        )
         return {
             "slots": [
                 {"role": "hook", "passage_id": candidates[0]["id"], "reason": "提出问题"},
@@ -365,6 +380,7 @@ def test_project_suggest_creation_uses_trusted_passage_excerpts(monkeypatch) -> 
 
     assert result["themes"] == ["团队成长"]
     assert result["source_candidate_count"] == 1
+    assert result["model_call"]["status"] == "succeeded"
     assert calls[0][2] == [
         {"id": "passage-1", "text": "我从新人逐渐成长为项目负责人。", "duration_ms": 3000}
     ]
@@ -579,6 +595,7 @@ def test_edit_plan_logical_waits_for_confirmation_before_creating_edit(
     monkeypatch.setenv("VIDEO_AGENT_MODEL", "fake-model")
     monkeypatch.setattr(server, "probe_media", _fake_probe)
     monkeypatch.setattr(server, "OpenAICompatibleModelGateway", _FakeNarrativeGateway)
+    _FakeNarrativeGateway.calls = []
     project = server.project_create("AI叙事", str(materials), str(tmp_path / "output"))
     _wait_task(server.project_scan_materials(project["id"])["id"])
     indexed = server._read("materials", project["id"])["materials"]
@@ -605,12 +622,29 @@ def test_edit_plan_logical_waits_for_confirmation_before_creating_edit(
 
     assert plan["status"] == "awaiting_confirmation"
     assert plan["planning_method"] == "model_narrative"
+    assert plan["model_call"]["status"] == "succeeded"
+    assert server._read("model_calls", plan["model_call"]["id"]) == plan["model_call"]
     assert [slot["role"] for slot in plan["slots"]] == ["hook", "conclusion"]
     assert [slot["text"] for slot in plan["slots"]] == [
         "为什么视频需要逻辑？",
         "因为逻辑让观点更连贯。",
     ]
     assert server._list_records("edits") == []
+
+    alternative = server.edit_plan_logical(
+        project["id"],
+        "解释视频逻辑",
+        target_duration_ms=3000,
+        require_model=True,
+        previous_plan_id=plan["id"],
+    )
+
+    assert alternative["previous_plan_id"] == plan["id"]
+    assert alternative["variation_index"] == 1
+    assert _FakeNarrativeGateway.calls[-1] == {
+        "previous_passage_ids": [slot["passage_id"] for slot in plan["slots"]],
+        "variation_index": 1,
+    }
 
     edit = server.edit_create_from_logical_plan(plan["id"])
 

@@ -214,7 +214,46 @@ def test_gateway_plans_narrative_with_existing_passage_ids(model_server) -> None
         "requirement": "解释混剪逻辑",
         "target_duration_ms": 3000,
         "candidates": candidates,
+        "previous_passage_ids": [],
+        "variation_index": 0,
     }
+    assert _ModelHandler.received["temperature"] == 0.25
+
+
+def test_gateway_requests_alternative_narrative_with_previous_candidates(
+    model_server,
+) -> None:
+    """验证备选叙事把上一版候选ID和方案序号传给模型。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "slots": [
+                {"role": "point", "passage_id": "passage-2", "reason": "采用不同观点"}
+            ],
+            "missing_roles": [],
+            "reshoot_suggestions": [],
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+    candidates = [
+        {"id": "passage-1", "text": "第一版观点。", "duration_ms": 1000},
+        {"id": "passage-2", "text": "另一种观点。", "duration_ms": 1000},
+    ]
+
+    gateway.plan_narrative(
+        "生成备选方案",
+        3000,
+        candidates,
+        previous_passage_ids=["passage-1"],
+        variation_index=1,
+    )
+
+    user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
+    assert user_content["previous_passage_ids"] == ["passage-1"]
+    assert user_content["variation_index"] == 1
 
 
 @pytest.mark.parametrize(
@@ -296,6 +335,7 @@ def test_gateway_completes_structured_requirements(model_server) -> None:
     assert result["constraints"] == ["保留完整句", "删除重复观点", "保留原声"]
     user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
     assert user_content["target_duration_ms"] == 20000
+    assert _ModelHandler.received["temperature"] == 0.2
 
 
 @pytest.mark.parametrize(

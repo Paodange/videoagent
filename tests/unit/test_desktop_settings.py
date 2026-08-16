@@ -11,6 +11,7 @@ from video_agent.desktop_settings import (
     update_desktop_model_settings,
 )
 from video_agent.runtime import DesktopConfig, load_desktop_config, save_desktop_config
+from video_agent.storage import SQLiteRecordStore
 
 
 def _keep_environment(config: DesktopConfig) -> DesktopConfig:
@@ -257,6 +258,13 @@ def test_complete_requirements_uses_saved_model_configuration(
     result = complete_desktop_requirements("招聘视频", "招聘", 20000, "故事叙述")
 
     assert result["theme"] == "团队成长"
+    assert result["model_call"]["status"] == "succeeded"
+    assert (
+        SQLiteRecordStore(tmp_path / "local" / "SuperAgent" / "data").read(
+            "model_calls", result["model_call"]["id"]
+        )
+        == result["model_call"]
+    )
     assert captured["values"] == ("招聘视频", "招聘", 20000, "故事叙述")
     assert captured["config"].api_key == "saved-key"
 

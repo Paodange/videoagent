@@ -20,7 +20,7 @@ class ModelGatewayConfig:
     base_url: str
     model: str
     api_key: str | None = None
-    timeout_seconds: float = 30.0
+    timeout_seconds: float = 120.0
 
     @classmethod
     def from_env(cls) -> ModelGatewayConfig | None:
@@ -36,7 +36,7 @@ class ModelGatewayConfig:
         model = os.environ.get("VIDEO_AGENT_MODEL", "").strip()
         if not base_url or not model:
             return None
-        timeout = float(os.environ.get("VIDEO_AGENT_MODEL_TIMEOUT_SECONDS", "30"))
+        timeout = float(os.environ.get("VIDEO_AGENT_MODEL_TIMEOUT_SECONDS", "120"))
         if timeout <= 0:
             raise ValueError("VIDEO_AGENT_MODEL_TIMEOUT_SECONDS 必须大于零")
         return cls(
@@ -121,6 +121,8 @@ class OpenAICompatibleModelGateway:
         requirement: str,
         target_duration_ms: int,
         candidates: list[dict[str, Any]],
+        previous_passage_ids: list[str] | None = None,
+        variation_index: int = 0,
     ) -> dict:
         """请求模型仅使用可信候选 ID 规划普通话口播叙事结构。
 
@@ -128,6 +130,8 @@ class OpenAICompatibleModelGateway:
             requirement: 用户的自然语言成片需求。
             target_duration_ms: 目标成片时长，单位毫秒。
             candidates: 仅含稳定 ID、原始台词、时长和安全元数据的候选列表。
+            previous_passage_ids: 上一版方案已选择的可信候选ID。
+            variation_index: 从零开始的方案序号，大于零时要求生成备选结构。
 
         返回:
             严格校验后的叙事槽位、缺失职责和补拍建议。
@@ -136,19 +140,30 @@ class OpenAICompatibleModelGateway:
             ModelGatewayError: HTTP 调用失败或模型结果违反候选选择协议时抛出。
         """
         candidate_ids = [candidate["id"] for candidate in candidates]
+        previous = previous_passage_ids or []
+        if variation_index < 0:
+            raise ValueError("variation_index 不能小于零")
+        unknown_previous = set(previous) - set(candidate_ids)
+        if unknown_previous:
+            raise ValueError("previous_passage_ids 包含未知候选ID")
         result = self._request_json(
             (
                 "你是普通话口播叙事规划器。只能选择用户消息中已有的候选 ID，"
                 "不得返回或改写台词。仅返回 JSON 对象，顶层必须恰好包含 slots、"
                 "missing_roles、reshoot_suggestions。slots 每项只能包含 role、passage_id、"
                 "reason；role 只能是 hook、background、point、explanation、example、"
-                "conclusion、call_to_action。同一候选最多选择一次。"
+                "conclusion、call_to_action。同一候选最多选择一次。variation_index大于零时，"
+                "在不损害完整性和逻辑性的前提下，优先采用不同于previous_passage_ids的候选"
+                "和叙事组合；素材不足时允许复用必要候选。"
             ),
             {
                 "requirement": requirement,
                 "target_duration_ms": target_duration_ms,
                 "candidates": candidates,
+                "previous_passage_ids": previous,
+                "variation_index": variation_index,
             },
+            temperature=0.25,
         )
         return _validate_narrative_plan(result, candidate_ids)
 
@@ -185,6 +200,7 @@ class OpenAICompatibleModelGateway:
                 "target_duration_ms": target_duration_ms,
                 "narrative": narrative,
             },
+            temperature=0.2,
         )
         return _validate_completed_requirements(result)
 
@@ -218,6 +234,7 @@ class OpenAICompatibleModelGateway:
                 "current": current,
                 "transcript_excerpts": transcript_excerpts,
             },
+            temperature=0.2,
         )
         return _validate_creation_suggestion(result)
 
@@ -238,12 +255,18 @@ class OpenAICompatibleModelGateway:
             raise ModelGatewayError("模型连接成功，但响应不符合结构化输出协议")
         return "连接成功，模型支持结构化叙事规划。"
 
-    def _request_json(self, system_content: str, user_content: dict) -> dict:
+    def _request_json(
+        self,
+        system_content: str,
+        user_content: dict,
+        temperature: float = 0,
+    ) -> dict:
         """执行通用结构化 Chat Completions 请求。
 
         参数:
             system_content: 约束模型输出协议的系统消息。
             user_content: 可安全发送给模型的结构化用户消息。
+            temperature: 零到一之间的模型采样温度。
 
         返回:
             模型消息中解析得到的 JSON 对象。
@@ -251,9 +274,11 @@ class OpenAICompatibleModelGateway:
         异常:
             ModelGatewayError: HTTP 调用失败或响应不是 JSON 对象时抛出。
         """
+        if not 0 <= temperature <= 1:
+            raise ValueError("temperature 必须在零到一之间")
         payload = {
             "model": self._config.model,
-            "temperature": 0,
+            "temperature": temperature,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system_content},
