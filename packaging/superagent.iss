@@ -24,8 +24,7 @@ UninstallDisplayIcon={app}\SuperAgent.exe
 Source: "..\dist\SuperAgent\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\SuperAgent 设置"; Filename: "{app}\SuperAgent.exe"
-Name: "{group}\SuperAgent 命令行"; Filename: "{app}\SuperAgent-CLI.exe"
+Name: "{group}\SuperAgent"; Filename: "{app}\SuperAgent.exe"
 Name: "{group}\卸载 SuperAgent"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\SuperAgent"; Filename: "{app}\SuperAgent.exe"; Tasks: desktopicon
 
@@ -33,4 +32,4 @@ Name: "{autodesktop}\SuperAgent"; Filename: "{app}\SuperAgent.exe"; Tasks: deskt
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "其他选项:"
 
 [Run]
-Filename: "{app}\SuperAgent.exe"; Description: "启动 SuperAgent 首次配置"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\SuperAgent.exe"; Description: "启动 SuperAgent"; Flags: nowait postinstall skipifsilent

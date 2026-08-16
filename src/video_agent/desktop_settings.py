@@ -12,6 +12,7 @@ from video_agent.runtime import (
     DesktopConfig,
     app_data_dir,
     apply_desktop_environment,
+    executable_dir,
     load_desktop_config,
     save_desktop_config,
 )
@@ -251,9 +252,11 @@ def _default_config() -> DesktopConfig:
         使用用户应用数据目录作为素材与输出根目录的离线配置。
     """
     root = app_data_dir()
+    bundled_small = executable_dir() / "models" / "whisper" / "small" / "model.bin"
     return DesktopConfig(
         materials_dir=root / "materials",
         output_dir=root / "output",
+        whisper_model="small" if bundled_small.is_file() else None,
     )
 
 

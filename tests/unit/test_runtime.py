@@ -8,6 +8,7 @@ from video_agent.runtime import (
     apply_desktop_environment,
     load_desktop_config,
     resolve_executable,
+    resolve_whisper_model,
     save_desktop_config,
 )
 from video_agent.setup_wizard import (
@@ -155,6 +156,39 @@ def test_resolve_executable_falls_back_to_path(monkeypatch) -> None:
     monkeypatch.setattr("video_agent.runtime.shutil.which", lambda name: f"C:/tools/{name}.exe")
 
     assert resolve_executable("ffmpeg") == "C:/tools/ffmpeg.exe"
+
+
+def test_resolve_whisper_model_prefers_portable_bundle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证便携包内置模型优先于需要联网解析的模型名称。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    executable = tmp_path / "portable"
+    model_dir = executable / "models" / "whisper" / "small"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.bin").touch()
+    monkeypatch.setattr("video_agent.runtime.executable_dir", lambda: executable)
+
+    assert resolve_whisper_model("small") == str(model_dir.resolve())
+
+
+def test_resolve_whisper_model_keeps_remote_name_without_local_copy(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证未携带本地模型时仍保留原名称以兼容开发环境自动下载。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    monkeypatch.setattr("video_agent.runtime.executable_dir", lambda: tmp_path / "app")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    assert resolve_whisper_model("small") == "small"
 
 
 def test_configured_whisper_model_prefers_downloaded_local_model(

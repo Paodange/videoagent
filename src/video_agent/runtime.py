@@ -156,7 +156,7 @@ def apply_desktop_environment(config: DesktopConfig | None = None) -> DesktopCon
         "VIDEO_AGENT_VISION_BASE_URL": loaded.vision_base_url,
         "VIDEO_AGENT_VISION_API_KEY": loaded.vision_api_key,
         "VIDEO_AGENT_VISION_MODEL": loaded.vision_model,
-        "VIDEO_AGENT_WHISPER_MODEL": loaded.whisper_model,
+        "VIDEO_AGENT_WHISPER_MODEL": resolve_whisper_model(loaded.whisper_model),
         "VIDEO_AGENT_REQUIRE_AI_NARRATIVE": (
             "1" if loaded.require_ai_narrative else None
         ),
@@ -198,6 +198,31 @@ def resolve_executable(name: str) -> str | None:
             if candidate.is_file():
                 return str(candidate)
     return shutil.which(name)
+
+
+def resolve_whisper_model(model_name: str | None) -> str | None:
+    """优先解析便携包或用户目录中的离线语音模型。
+
+    参数:
+        model_name: faster-whisper 模型名称、本地目录或空值。
+
+    返回:
+        已找到的完整本地模型目录；没有内置模型时保留原模型名称；未启用时返回空值。
+    """
+    if not model_name:
+        return None
+    configured = Path(model_name).expanduser()
+    if configured.is_dir() and (configured / "model.bin").is_file():
+        return str(configured.resolve())
+    model_folder = configured.name
+    candidates = (
+        executable_dir() / "models" / "whisper" / model_folder,
+        app_data_dir() / "models" / "whisper" / model_folder,
+    )
+    for candidate in candidates:
+        if (candidate / "model.bin").is_file():
+            return str(candidate.resolve())
+    return model_name
 
 
 def packaged_mcp_executable() -> Path:

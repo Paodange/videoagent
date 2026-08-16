@@ -28,43 +28,6 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
-setup = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="SuperAgent",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=False,
-    disable_windowed_traceback=False,
-)
-mcp = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="SuperAgent-MCP",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=True,
-)
-cli = EXE(
-    pyz,
-    a.scripts,
-    [],
-    exclude_binaries=True,
-    name="SuperAgent-CLI",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    console=True,
-)
 bridge = EXE(
     pyz,
     a.scripts,
@@ -79,9 +42,6 @@ bridge = EXE(
 )
 
 COLLECT(
-    setup,
-    mcp,
-    cli,
     bridge,
     a.binaries,
     a.datas,

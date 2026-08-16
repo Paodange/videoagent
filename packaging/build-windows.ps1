@@ -1,5 +1,7 @@
 param(
-    [switch]$SkipInstaller
+    [switch]$SkipInstaller,
+    [string]$WhisperModel = "small",
+    [string]$WhisperModelSource = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,29 +13,62 @@ $ffprobe = (Get-Command ffprobe -ErrorAction Stop).Source
 $env:SUPERAGENT_FFMPEG = $ffmpeg
 $env:SUPERAGENT_FFPROBE = $ffprobe
 
-Write-Host "Installing build dependencies..."
+Write-Host "Installing locked build dependencies..."
 uv sync --extra desktop --extra packaging
 
-Write-Host "Building portable SuperAgent directory..."
+Write-Host "Building embedded React interface..."
+npm --prefix "ui/SuperAgent.Desktop/WebApp" run build
+
+Write-Host "Building packaged Python bridge and media tools..."
 uv run pyinstaller packaging/superagent.spec --noconfirm --clean
 
 $portable = Join-Path $ProjectRoot "dist\SuperAgent"
-if (-not (Test-Path (Join-Path $portable "SuperAgent.exe"))) {
-    throw "PyInstaller build did not create SuperAgent.exe"
+$bridge = Join-Path $portable "SuperAgent-Bridge.exe"
+if (-not (Test-Path -LiteralPath $bridge)) {
+    throw "PyInstaller build did not create SuperAgent-Bridge.exe"
 }
 
-Write-Host "Running packaged desktop bridge smoke check..."
+Write-Host "Publishing self-contained WPF entry executable..."
+$wpfPublish = Join-Path $ProjectRoot "build\wpf-portable"
+dotnet publish "ui/SuperAgent.Desktop/Shell/SuperAgent.Desktop.csproj" `
+    -c Release `
+    -r win-x64 `
+    --self-contained true `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:DebugType=None `
+    -o $wpfPublish
+Copy-Item -LiteralPath (Join-Path $wpfPublish "SuperAgent.Desktop.exe") `
+    -Destination (Join-Path $portable "SuperAgent.exe") -Force
+Copy-Item -LiteralPath (Join-Path $wpfPublish "web") `
+    -Destination (Join-Path $portable "web") -Recurse -Force
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "PORTABLE-README.txt") `
+    -Destination (Join-Path $portable "README.txt") -Force
+
+if (-not $WhisperModelSource) {
+    $huggingFaceRoot = Join-Path $HOME ".cache\huggingface\hub\models--Systran--faster-whisper-$WhisperModel\snapshots"
+    if (Test-Path -LiteralPath $huggingFaceRoot) {
+        $WhisperModelSource = Get-ChildItem -LiteralPath $huggingFaceRoot -Directory |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "model.bin") } |
+            Select-Object -First 1 -ExpandProperty FullName
+    }
+}
+if (-not $WhisperModelSource -or -not (Test-Path -LiteralPath (Join-Path $WhisperModelSource "model.bin"))) {
+    throw "未找到完整的 faster-whisper $WhisperModel 模型，请先下载或通过 -WhisperModelSource 指定目录"
+}
+$modelTarget = Join-Path $portable "models\whisper\$WhisperModel"
+New-Item -ItemType Directory -Path $modelTarget -Force | Out-Null
+Copy-Item -Path (Join-Path $WhisperModelSource "*") -Destination $modelTarget -Recurse -Force
+
+Write-Host "Running packaged bridge smoke check..."
 $bridgeStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
-$bridgeStartInfo.FileName = Join-Path $portable "SuperAgent-Bridge.exe"
+$bridgeStartInfo.FileName = $bridge
+$bridgeStartInfo.WorkingDirectory = $portable
 $bridgeStartInfo.UseShellExecute = $false
 $bridgeStartInfo.CreateNoWindow = $true
 $bridgeStartInfo.RedirectStandardInput = $true
 $bridgeStartInfo.RedirectStandardOutput = $true
 $bridgeStartInfo.RedirectStandardError = $true
-$utf8WithoutBom = [System.Text.UTF8Encoding]::new($false)
-$bridgeStartInfo.StandardInputEncoding = $utf8WithoutBom
-$bridgeStartInfo.StandardOutputEncoding = $utf8WithoutBom
-$bridgeStartInfo.StandardErrorEncoding = $utf8WithoutBom
 $bridgeProcess = [System.Diagnostics.Process]::Start($bridgeStartInfo)
 try {
     $bridgeProcess.StandardInput.WriteLine('{"id":"packaging-smoke","method":"health","params":{}}')
@@ -48,35 +83,29 @@ try {
     }
 } finally {
     if (-not $bridgeProcess.HasExited) {
-        $bridgeProcess.Kill($true)
+        $bridgeProcess.Kill()
     }
     $bridgeProcess.Dispose()
 }
 
+$zipPath = Join-Path $ProjectRoot "dist\SuperAgent-Portable-win-x64.zip"
+if (Test-Path -LiteralPath $zipPath) {
+    Remove-Item -LiteralPath $zipPath -Force
+}
+Compress-Archive -LiteralPath $portable -DestinationPath $zipPath -CompressionLevel Optimal
+Write-Host "Portable package complete: $zipPath"
+
 if ($SkipInstaller) {
-    Write-Host "Portable build complete: $portable"
     exit 0
 }
 
 $iscc = Get-Command iscc -ErrorAction SilentlyContinue
 if (-not $iscc) {
-    $candidates = @(
-        "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
-        "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-        "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-    )
-    $isccPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-} else {
-    $isccPath = $iscc.Source
-}
-if (-not $isccPath) {
-    Write-Warning "Inno Setup 6 was not found. Portable build is ready; install Inno Setup and rerun to create Setup.exe."
+    Write-Warning "Inno Setup 6 was not found. Portable ZIP is ready."
     exit 0
 }
-
-Write-Host "Building Windows installer..."
-& $isccPath "packaging\superagent.iss"
+Write-Host "Building optional Windows installer..."
+& $iscc.Source "packaging\superagent.iss"
 if ($LASTEXITCODE -ne 0) {
     throw "Inno Setup build failed"
 }
-Write-Host "Installer build complete: dist\installer"
