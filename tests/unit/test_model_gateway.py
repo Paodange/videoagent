@@ -17,16 +17,24 @@ class _ModelHandler(BaseHTTPRequestHandler):
     """提供模型网关单元测试使用的本地 HTTP 响应器。"""
 
     response_content = '{"rankings":[]}'
+    response_contents: list[str] = []
     received: dict | None = None
+    received_requests: list[dict] = []
     authorization: str | None = None
 
     def do_POST(self) -> None:
         """接收请求并返回 OpenAI-compatible Chat Completions 响应。"""
         body = self.rfile.read(int(self.headers["Content-Length"]))
         type(self).received = json.loads(body)
+        type(self).received_requests.append(type(self).received)
         type(self).authorization = self.headers.get("Authorization")
+        content = (
+            type(self).response_contents.pop(0)
+            if type(self).response_contents
+            else type(self).response_content
+        )
         response = {
-            "choices": [{"message": {"content": type(self).response_content}}],
+            "choices": [{"message": {"content": content}}],
         }
         encoded = json.dumps(response).encode()
         self.send_response(200)
@@ -51,6 +59,8 @@ def model_server():
     返回:
         本地服务基础 URL。
     """
+    _ModelHandler.response_contents = []
+    _ModelHandler.received_requests = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ModelHandler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -254,6 +264,49 @@ def test_gateway_requests_alternative_narrative_with_previous_candidates(
     user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
     assert user_content["previous_passage_ids"] == ["passage-1"]
     assert user_content["variation_index"] == 1
+
+
+def test_gateway_retries_when_alternative_repeats_previous_selection(
+    model_server,
+) -> None:
+    """验证模型原样返回上一版时会再次要求更换可用候选。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    repeated = json.dumps(
+        {
+            "slots": [{"role": "point", "passage_id": "passage-1", "reason": "重复"}],
+            "missing_roles": [],
+            "reshoot_suggestions": [],
+        }
+    )
+    changed = json.dumps(
+        {
+            "slots": [{"role": "point", "passage_id": "passage-2", "reason": "替换"}],
+            "missing_roles": [],
+            "reshoot_suggestions": [],
+        }
+    )
+    _ModelHandler.response_contents = [repeated, changed]
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.plan_narrative(
+        "生成备选方案",
+        3000,
+        [
+            {"id": "passage-1", "text": "上一版。", "duration_ms": 1000},
+            {"id": "passage-2", "text": "备选。", "duration_ms": 1000},
+        ],
+        previous_passage_ids=["passage-1"],
+        variation_index=1,
+    )
+
+    assert result["slots"][0]["passage_id"] == "passage-2"
+    assert len(_ModelHandler.received_requests) == 2
+    retry = json.loads(_ModelHandler.received_requests[1]["messages"][1]["content"])
+    assert "必须更换" in retry["retry_reason"]
+    assert _ModelHandler.received_requests[1]["temperature"] == 0.45
 
 
 @pytest.mark.parametrize(

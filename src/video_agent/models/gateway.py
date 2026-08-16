@@ -146,26 +146,39 @@ class OpenAICompatibleModelGateway:
         unknown_previous = set(previous) - set(candidate_ids)
         if unknown_previous:
             raise ValueError("previous_passage_ids 包含未知候选ID")
-        result = self._request_json(
-            (
-                "你是普通话口播叙事规划器。只能选择用户消息中已有的候选 ID，"
-                "不得返回或改写台词。仅返回 JSON 对象，顶层必须恰好包含 slots、"
-                "missing_roles、reshoot_suggestions。slots 每项只能包含 role、passage_id、"
-                "reason；role 只能是 hook、background、point、explanation、example、"
-                "conclusion、call_to_action。同一候选最多选择一次。variation_index大于零时，"
-                "在不损害完整性和逻辑性的前提下，优先采用不同于previous_passage_ids的候选"
-                "和叙事组合；素材不足时允许复用必要候选。"
-            ),
-            {
+        system_content = (
+            "你是普通话口播叙事规划器。只能选择用户消息中已有的候选 ID，"
+            "不得返回或改写台词。仅返回 JSON 对象，顶层必须恰好包含 slots、"
+            "missing_roles、reshoot_suggestions。slots 每项只能包含 role、passage_id、"
+            "reason；role 只能是 hook、background、point、explanation、example、"
+            "conclusion、call_to_action。同一候选最多选择一次。variation_index大于零时，"
+            "在不损害完整性和逻辑性的前提下，优先采用不同于previous_passage_ids的候选"
+            "和叙事组合；素材不足时允许复用必要候选。"
+        )
+        has_unused_candidates = bool(set(candidate_ids) - set(previous))
+        attempts = 2 if variation_index > 0 and has_unused_candidates else 1
+        for attempt in range(attempts):
+            request_content = {
                 "requirement": requirement,
                 "target_duration_ms": target_duration_ms,
                 "candidates": candidates,
                 "previous_passage_ids": previous,
                 "variation_index": variation_index,
-            },
-            temperature=0.25,
-        )
-        return _validate_narrative_plan(result, candidate_ids)
+            }
+            if attempt > 0:
+                request_content["retry_reason"] = "上一响应与上一版候选顺序完全相同，必须更换至少一个候选"
+            result = _validate_narrative_plan(
+                self._request_json(
+                    system_content,
+                    request_content,
+                    temperature=0.25 + attempt * 0.2,
+                ),
+                candidate_ids,
+            )
+            selected_ids = [item["passage_id"] for item in result["slots"]]
+            if attempts == 1 or selected_ids != previous:
+                return result
+        raise ModelGatewayError("模型连续返回与上一版相同的候选顺序，未生成有效备选方案")
 
     def complete_requirements(
         self,
