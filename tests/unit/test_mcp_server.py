@@ -80,7 +80,11 @@ class _FakeNarrativeGateway:
         )
         return {
             "slots": [
-                {"role": "hook", "passage_id": candidates[0]["id"], "reason": "提出问题"},
+                {
+                    "role": "hook",
+                    "passage_id": candidates[0]["id"],
+                    "reason": "提出问题",
+                },
                 {
                     "role": "conclusion",
                     "passage_id": candidates[-1]["id"],
@@ -372,7 +376,9 @@ def test_project_suggest_creation_uses_trusted_passage_excerpts(monkeypatch) -> 
         "_load_logical_context",
         lambda *args: ({"id": "project-1"}, Path("."), {}, [], passages),
     )
-    monkeypatch.setattr(server, "_create_model_gateway", lambda: (SuggestionGateway(), None))
+    monkeypatch.setattr(
+        server, "_create_model_gateway", lambda: (SuggestionGateway(), None)
+    )
 
     result = server.project_suggest_creation(
         "project-1", "突出成长", "招聘", 20000, "故事叙述"
@@ -382,7 +388,11 @@ def test_project_suggest_creation_uses_trusted_passage_excerpts(monkeypatch) -> 
     assert result["source_candidate_count"] == 1
     assert result["model_call"]["status"] == "succeeded"
     assert calls[0][2] == [
-        {"id": "passage-1", "text": "我从新人逐渐成长为项目负责人。", "duration_ms": 3000}
+        {
+            "id": "passage-1",
+            "text": "我从新人逐渐成长为项目负责人。",
+            "duration_ms": 3000,
+        }
     ]
 
 
@@ -435,7 +445,9 @@ def test_edit_create_logical_builds_complete_sentence_video_and_subtitles(
     source.write_bytes(b"video")
     monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(server, "probe_media", _fake_probe)
-    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
     _wait_task(server.project_scan_materials(project["id"])["id"])
     material = server._read("materials", project["id"])["materials"][0]
     server._write(
@@ -458,7 +470,11 @@ def test_edit_create_logical_builds_complete_sentence_video_and_subtitles(
 
     tracks = {track["type"]: track for track in edit["timeline"]["tracks"]}
     assert edit["planning_method"] == "deterministic_fallback"
-    assert [clip["source_start_ms"] for clip in tracks["video"]["clips"]] == [0, 900, 1800]
+    assert [clip["source_start_ms"] for clip in tracks["video"]["clips"]] == [
+        0,
+        900,
+        1800,
+    ]
     assert all(clip["include_source_audio"] for clip in tracks["video"]["clips"])
     assert [clip["text"] for clip in tracks["subtitle"]["clips"]] == [
         "为什么混剪会乱？",
@@ -491,7 +507,9 @@ def test_edit_create_logical_clamps_small_transcript_end_overrun(
     (materials / "speech.mp4").write_bytes(b"video")
     monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(server, "probe_media", _fake_probe)
-    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
     _wait_task(server.project_scan_materials(project["id"])["id"])
     material = server._read("materials", project["id"])["materials"][0]
     transcript = {
@@ -528,7 +546,9 @@ def test_edit_create_logical_drops_small_whisper_tail_after_media_end(
     (materials / "speech.mp4").write_bytes(b"video")
     monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(server, "probe_media", _fake_probe)
-    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
     _wait_task(server.project_scan_materials(project["id"])["id"])
     material = server._read("materials", project["id"])["materials"][0]
     transcript = {
@@ -555,7 +575,9 @@ def test_edit_create_logical_drops_small_whisper_tail_after_media_end(
         server.edit_create_logical(project["id"], "制作逻辑口播")
 
 
-def test_edit_create_logical_requires_trusted_transcripts(tmp_path: Path, monkeypatch) -> None:
+def test_edit_create_logical_requires_trusted_transcripts(
+    tmp_path: Path, monkeypatch
+) -> None:
     """验证没有逐句转录时拒绝伪造逻辑口播剪辑。
 
     参数:
@@ -570,7 +592,9 @@ def test_edit_create_logical_requires_trusted_transcripts(tmp_path: Path, monkey
     (materials / "speech.mp4").write_bytes(b"video")
     monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(server, "probe_media", _fake_probe)
-    project = server.project_create("口播项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
     _wait_task(server.project_scan_materials(project["id"])["id"])
 
     with pytest.raises(ValueError, match="逐句转录"):
@@ -610,7 +634,9 @@ def test_edit_plan_logical_waits_for_confirmation_before_creating_edit(
                     {
                         "start_ms": 0,
                         "end_ms": 1200,
-                        "text": "为什么视频需要逻辑？" if index == 0 else "因为逻辑让观点更连贯。",
+                        "text": "为什么视频需要逻辑？"
+                        if index == 0
+                        else "因为逻辑让观点更连贯。",
                     }
                 ],
             },
@@ -791,9 +817,10 @@ def test_server_registers_minimum_tools() -> None:
         "project_learn_style",
         "project_analyze_materials",
         "project_get_analysis_report",
-            "project_scan_materials",
-            "project_suggest_creation",
-            "material_search",
+        "project_get_material_analysis_status",
+        "project_scan_materials",
+        "project_suggest_creation",
+        "material_search",
         "style_get",
         "style_list",
         "style_revise",

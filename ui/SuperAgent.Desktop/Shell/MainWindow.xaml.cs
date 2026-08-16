@@ -115,6 +115,9 @@ public partial class MainWindow : Window
             case "start-generation":
                 await StartGenerationAsync(message.RootElement);
                 break;
+            case "analyze-materials":
+                await AnalyzeMaterialsAsync();
+                break;
             case "complete-requirements":
                 await CompleteRequirementsAsync(message.RootElement);
                 break;
@@ -176,7 +179,7 @@ public partial class MainWindow : Window
 
             _workflowCancellation = new CancellationTokenSource();
             var cancellationToken = _workflowCancellation.Token;
-            PostWorkflowStatus(2, "running", "正在应用片段修订并同步字幕");
+            PostWorkflowStatus(3, "running", "正在应用片段修订并同步字幕");
             using var revised = await _bridge.InvokeAsync(
                 "edit.revise",
                 new
@@ -192,14 +195,14 @@ public partial class MainWindow : Window
             _preparedJianyingPackage = null;
             _preparedJianyingProjectName = null;
 
-            PostWorkflowStatus(2, "running", "正在重新渲染修订后的真实预览");
+            PostWorkflowStatus(3, "running", "正在重新渲染修订后的真实预览");
             using var render = await _bridge.InvokeAsync(
                 "edit.render_preview",
                 new { edit_id = _currentEditId },
                 cancellationToken);
             var renderStatus = await WaitForTaskAsync(
                 render.RootElement.GetProperty("id").GetString()!,
-                2,
+                3,
                 cancellationToken);
             var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
                 ?? throw new InvalidOperationException("预览任务未返回输出文件");
@@ -208,7 +211,7 @@ public partial class MainWindow : Window
             PostWebMessage(new
             {
                 type = "revision-completed",
-                stage = 2,
+                stage = 3,
                 editId = _currentEditId,
                 previewUrl,
                 edit = JsonSerializer.Deserialize<object>(revised.RootElement.GetRawText()),
@@ -231,11 +234,15 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 打开Windows文件夹选择器，并把用户选择的素材目录通知给前端。
+    /// 打开Windows文件夹选择器，授权目录后独立扫描素材并通知前端。
     /// </summary>
-    /// <returns>文件夹选择取消或安全授权完成时结束的任务。</returns>
+    /// <returns>文件夹选择取消，或授权与扫描完成时结束的任务。</returns>
     private async Task ChooseMaterialFolderAsync()
     {
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
         var dialog = new OpenFolderDialog
         {
             Title = "选择视频素材文件夹",
@@ -257,12 +264,16 @@ public partial class MainWindow : Window
                 "config.authorize_workspace",
                 new { materials_dir = dialog.FolderName, output_dir = _mediaRoot });
             _materialsPath = dialog.FolderName;
+            _currentProjectId = null;
+            _currentEditId = null;
+            _currentNarrativePlanId = null;
             PostWebMessage(new
             {
                 type = "materials-selected",
                 path = dialog.FolderName,
                 name = Path.GetFileName(dialog.FolderName),
             });
+            await ScanSelectedMaterialsAsync();
         }
         catch (Exception error)
         {
@@ -271,7 +282,174 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 编排创建项目、扫描、分析、逻辑粗剪和预览渲染的单项目真实闭环。
+    /// 为当前已授权素材目录创建或复用项目，并执行独立素材扫描。
+    /// </summary>
+    /// <returns>扫描完成、取消或失败消息发送完毕时结束的任务。</returns>
+    private async Task ScanSelectedMaterialsAsync()
+    {
+        if (_bridge is null || _materialsPath is null || _workflowCancellation is not null)
+        {
+            return;
+        }
+        _workflowCancellation = new CancellationTokenSource();
+        var cancellationToken = _workflowCancellation.Token;
+        try
+        {
+            var projectId = await EnsureCurrentProjectAsync(cancellationToken);
+            using var scan = await _bridge.InvokeAsync(
+                "project.scan",
+                new { project_id = projectId },
+                cancellationToken);
+            await WaitForTaskAsync(
+                scan.RootElement.GetProperty("id").GetString()!,
+                0,
+                cancellationToken);
+            using var status = await _bridge.InvokeAsync(
+                "project.analysis_status",
+                new
+                {
+                    project_id = projectId,
+                    enable_transcription = true,
+                    enable_vision = false,
+                },
+                cancellationToken);
+            PostWebMessage(new
+            {
+                type = "materials-scanned",
+                stage = 0,
+                projectId,
+                status = JsonSerializer.Deserialize<object>(status.RootElement.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消素材扫描" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
+            _currentTaskId = null;
+            _workflowCancellation.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 对已扫描项目执行独立转录分析，并返回逐素材状态和分析报告。
+    /// </summary>
+    /// <returns>分析完成、取消或失败消息发送完毕时结束的任务。</returns>
+    private async Task AnalyzeMaterialsAsync()
+    {
+        if (_bridge is null || _currentProjectId is null || _workflowCancellation is not null)
+        {
+            PostWorkflowFailure("请先选择并扫描素材目录");
+            return;
+        }
+        _workflowCancellation = new CancellationTokenSource();
+        var cancellationToken = _workflowCancellation.Token;
+        try
+        {
+            using var analyze = await _bridge.InvokeAsync(
+                "project.analyze",
+                new
+                {
+                    project_id = _currentProjectId,
+                    force = false,
+                    enable_transcription = true,
+                    enable_vision = false,
+                },
+                cancellationToken);
+            await WaitForTaskAsync(
+                analyze.RootElement.GetProperty("id").GetString()!,
+                1,
+                cancellationToken);
+            using var report = await _bridge.InvokeAsync(
+                "project.analysis_report",
+                new { project_id = _currentProjectId },
+                cancellationToken);
+            using var status = await _bridge.InvokeAsync(
+                "project.analysis_status",
+                new
+                {
+                    project_id = _currentProjectId,
+                    enable_transcription = true,
+                    enable_vision = false,
+                },
+                cancellationToken);
+            PostWebMessage(new
+            {
+                type = "material-analysis-ready",
+                stage = 1,
+                projectId = _currentProjectId,
+                report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
+                status = JsonSerializer.Deserialize<object>(status.RootElement.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消素材分析" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
+            _currentTaskId = null;
+            _workflowCancellation.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 查找当前素材目录已有项目，若不存在则创建新的授权项目。
+    /// </summary>
+    /// <param name="cancellationToken">取消项目查询或创建的令牌。</param>
+    /// <returns>可用于后续扫描和分析的项目 ID。</returns>
+    /// <exception cref="InvalidOperationException">桥接服务、素材目录或项目 ID 不可用时抛出。</exception>
+    private async Task<string> EnsureCurrentProjectAsync(CancellationToken cancellationToken)
+    {
+        if (_bridge is null || _materialsPath is null)
+        {
+            throw new InvalidOperationException("视频处理服务或素材目录尚未就绪");
+        }
+        PostWorkflowStatus(0, "running", "正在创建项目并校验素材目录");
+        using var existing = await _bridge.InvokeAsync(
+            "project.find_by_materials",
+            new { materials_dir = _materialsPath },
+            cancellationToken);
+        var existingProject = existing.RootElement.GetProperty("project");
+        if (existingProject.ValueKind != JsonValueKind.Null)
+        {
+            _currentProjectId = existingProject.GetProperty("id").GetString();
+        }
+        else
+        {
+            var outputDirectory = Path.Combine(
+                _mediaRoot,
+                DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+            Directory.CreateDirectory(outputDirectory);
+            using var created = await _bridge.InvokeAsync(
+                "project.create",
+                new
+                {
+                    name = $"桌面创作 {DateTime.Now:yyyy-MM-dd HH:mm}",
+                    materials_dir = _materialsPath,
+                    output_dir = outputDirectory,
+                    allow_remote_visual_analysis = false,
+                },
+                cancellationToken);
+            _currentProjectId = created.RootElement.GetProperty("id").GetString();
+        }
+        return _currentProjectId
+            ?? throw new InvalidOperationException("后端未返回项目ID");
+    }
+
+    /// <summary>
+    /// 在已有可靠素材分析上生成创作建议，降级时继续生成待确认叙事方案。
     /// </summary>
     /// <param name="message">包含自然语言需求、时长、主题和叙事方式的前端消息。</param>
     /// <returns>工作流完成或失败时结束的任务。</returns>
@@ -330,74 +508,40 @@ public partial class MainWindow : Window
             PostWorkflowFailure(error.Message);
             return;
         }
-        var outputDirectory = Path.Combine(
-            _mediaRoot,
-            DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+        if (_currentProjectId is null)
+        {
+            PostWorkflowFailure("请先完成素材扫描与分析");
+            return;
+        }
         _workflowCancellation = new CancellationTokenSource();
         var cancellationToken = _workflowCancellation.Token;
 
         try
         {
-            PostWorkflowStatus(0, "running", "正在创建项目并校验素材目录");
-            using var existing = await _bridge.InvokeAsync(
-                "project.find_by_materials",
-                new { materials_dir = _materialsPath },
-                cancellationToken);
-            var existingProject = existing.RootElement.GetProperty("project");
-            if (existingProject.ValueKind == JsonValueKind.Null)
-            {
-                Directory.CreateDirectory(outputDirectory);
-                using var created = await _bridge.InvokeAsync(
-                    "project.create",
-                    new
-                    {
-                        name = $"桌面创作 {DateTime.Now:yyyy-MM-dd HH:mm}",
-                        materials_dir = _materialsPath,
-                        output_dir = outputDirectory,
-                        allow_remote_visual_analysis = false,
-                    },
-                    cancellationToken);
-                _currentProjectId = created.RootElement.GetProperty("id").GetString();
-            }
-            else
-            {
-                _currentProjectId = existingProject.GetProperty("id").GetString();
-                PostWorkflowStatus(0, "running", "已找到同一素材项目，正在复用分析缓存");
-            }
-            var projectId = _currentProjectId
-                ?? throw new InvalidOperationException("后端未返回项目ID");
-
-            using var scan = await _bridge.InvokeAsync(
-                "project.scan",
-                new { project_id = projectId },
-                cancellationToken);
-            await WaitForTaskAsync(
-                scan.RootElement.GetProperty("id").GetString()!,
-                0,
-                cancellationToken);
-
-            using var analyze = await _bridge.InvokeAsync(
-                "project.analyze",
+            var projectId = _currentProjectId;
+            using var analysisStatus = await _bridge.InvokeAsync(
+                "project.analysis_status",
                 new
                 {
                     project_id = projectId,
-                    force = false,
                     enable_transcription = true,
                     enable_vision = false,
                 },
                 cancellationToken);
-            await WaitForTaskAsync(
-                analyze.RootElement.GetProperty("id").GetString()!,
-                0,
-                cancellationToken);
-
+            var summary = analysisStatus.RootElement.GetProperty("summary");
+            if (summary.GetProperty("total").GetInt32() == 0
+                || summary.GetProperty("completed").GetInt32()
+                    != summary.GetProperty("total").GetInt32())
+            {
+                throw new InvalidOperationException("当前项目尚未完成可靠素材分析，请先点击分析素材");
+            }
             using var report = await _bridge.InvokeAsync(
                 "project.analysis_report",
                 new { project_id = projectId },
                 cancellationToken);
             try
             {
-                PostWorkflowStatus(1, "running", "正在根据真实素材文案生成创作建议");
+                PostWorkflowStatus(2, "running", "正在根据真实素材文案生成创作建议");
                 using var suggestion = await _bridge.InvokeAsync(
                     "project.suggest_creation",
                     new
@@ -412,7 +556,7 @@ public partial class MainWindow : Window
                 PostWebMessage(new
                 {
                     type = "creation-suggestions-ready",
-                    stage = 1,
+                    stage = 2,
                     projectId,
                     report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
                     suggestion = JsonSerializer.Deserialize<object>(suggestion.RootElement.GetRawText()),
@@ -428,7 +572,7 @@ public partial class MainWindow : Window
                     report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
                 });
             }
-            PostWorkflowStatus(1, "running", "正在保护完整句、去重并组织叙事");
+            PostWorkflowStatus(2, "running", "正在保护完整句、去重并组织叙事");
             using var plan = await _bridge.InvokeAsync(
                 "edit.plan_logical",
                 new
@@ -444,7 +588,7 @@ public partial class MainWindow : Window
             PostWebMessage(new
             {
                 type = "narrative-plan-ready",
-                stage = 1,
+                stage = 2,
                 projectId,
                 planId = _currentNarrativePlanId,
                 report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
@@ -468,7 +612,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 调用已保存的文本模型补全创作约束，并把原始输入和建议结果交给用户确认。
+    /// 先基于真实字幕生成素材建议，再调用文本模型补全创作约束供用户确认。
     /// </summary>
     /// <param name="message">包含需求、主题、目标时长和叙事方式的前端消息。</param>
     /// <returns>模型补全成功或失败消息发送完成时结束的任务。</returns>
@@ -483,6 +627,15 @@ public partial class MainWindow : Window
             });
             return;
         }
+        if (_currentProjectId is null)
+        {
+            PostWebMessage(new
+            {
+                type = "requirements-completion-failed",
+                message = "请先完成素材分析，AI才能依据真实字幕补全需求",
+            });
+            return;
+        }
         try
         {
             var requirement = GetRequiredString(message, "requirement", "请先输入创作需求");
@@ -493,20 +646,41 @@ public partial class MainWindow : Window
             {
                 throw new InvalidOperationException("目标时长必须大于零");
             }
-            using var completed = await _bridge.InvokeAsync(
-                "ai.complete_requirements",
+            using var materialSuggestion = await _bridge.InvokeAsync(
+                "project.suggest_creation",
                 new
                 {
+                    project_id = _currentProjectId,
                     requirement,
                     theme,
                     target_duration_ms = targetDurationMs,
                     narrative,
+                });
+            var suggestion = materialSuggestion.RootElement;
+            var suggestedTheme = suggestion.GetProperty("themes")[0].GetString() ?? theme;
+            var suggestedNarrative = suggestion.GetProperty("narratives")[0].GetString()
+                ?? narrative;
+            var suggestedDuration = suggestion.GetProperty("target_duration_ms").GetInt32();
+            var reason = suggestion.GetProperty("reason").GetString() ?? "";
+            using var completed = await _bridge.InvokeAsync(
+                "ai.complete_requirements",
+                new
+                {
+                    requirement = $"{requirement}\n素材文案分析依据：{reason}",
+                    theme = suggestedTheme,
+                    target_duration_ms = suggestedDuration,
+                    narrative = suggestedNarrative,
                 });
             PostWebMessage(new
             {
                 type = "requirements-completed",
                 original = new { requirement, theme, targetDurationMs, narrative },
                 proposed = JsonSerializer.Deserialize<object>(completed.RootElement.GetRawText()),
+                materialBasis = new
+                {
+                    reason,
+                    sourceCandidateCount = suggestion.GetProperty("source_candidate_count").GetInt32(),
+                },
             });
         }
         catch (Exception error)
@@ -555,7 +729,7 @@ public partial class MainWindow : Window
             _workflowCancellation = new CancellationTokenSource();
             var cancellationToken = _workflowCancellation.Token;
             PostWorkflowStatus(
-                1,
+                2,
                 "running",
                 requestAlternative
                     ? "正在请求AI生成不同于上一版的备选叙事"
@@ -575,7 +749,7 @@ public partial class MainWindow : Window
             PostWebMessage(new
             {
                 type = "narrative-plan-ready",
-                stage = 1,
+                stage = 2,
                 projectId = _currentProjectId,
                 planId = _currentNarrativePlanId,
                 plan = JsonSerializer.Deserialize<object>(plan.RootElement.GetRawText()),
@@ -621,7 +795,7 @@ public partial class MainWindow : Window
             }
             _workflowCancellation = new CancellationTokenSource();
             var cancellationToken = _workflowCancellation.Token;
-            PostWorkflowStatus(2, "running", "正在按确认的叙事方案创建时间线");
+            PostWorkflowStatus(3, "running", "正在按确认的叙事方案创建时间线");
             using var edit = await _bridge.InvokeAsync(
                 "edit.create_from_plan",
                 new { plan_id = planId },
@@ -632,7 +806,7 @@ public partial class MainWindow : Window
             _preparedJianyingPackage = null;
             _preparedJianyingProjectName = null;
 
-            PostWorkflowStatus(2, "running", "正在用FFmpeg渲染真实预览");
+            PostWorkflowStatus(3, "running", "正在用FFmpeg渲染真实预览");
             using var render = await _bridge.InvokeAsync(
                 "edit.render_preview",
                 new { edit_id = _currentEditId },
@@ -647,7 +821,7 @@ public partial class MainWindow : Window
             PostWebMessage(new
             {
                 type = "generation-completed",
-                stage = 2,
+                stage = 3,
                 projectId = _currentProjectId,
                 editId = _currentEditId,
                 previewUrl,
@@ -881,11 +1055,11 @@ public partial class MainWindow : Window
                 && !string.IsNullOrWhiteSpace(_preparedJianyingPackage))
             {
                 packagePath = _preparedJianyingPackage;
-                PostWorkflowStatus(3, "running", "正在复用已生成的剪映导入包");
+                PostWorkflowStatus(4, "running", "正在复用已生成的剪映导入包");
             }
             else
             {
-                PostWorkflowStatus(3, "running", "正在生成剪映10.7 UI自动化导入包");
+                PostWorkflowStatus(4, "running", "正在生成剪映10.7 UI自动化导入包");
                 using var export = await _bridge.InvokeAsync(
                     "edit.export_jianying",
                     new
@@ -931,7 +1105,7 @@ public partial class MainWindow : Window
                 return;
             }
 
-            PostWorkflowStatus(3, "running", "正在操作剪映，请勿切换窗口或修改时间线");
+            PostWorkflowStatus(4, "running", "正在操作剪映，请勿切换窗口或修改时间线");
             using var started = await _bridge.InvokeAsync(
                 "jianying.import.start",
                 new { package_path = packagePath, project_name = projectName, reset = false },
@@ -942,7 +1116,7 @@ public partial class MainWindow : Window
             PostWebMessage(new
             {
                 type = "jianying-import-completed",
-                stage = 3,
+                stage = 4,
                 projectName,
                 message = finalStatus.GetProperty("message").GetString() ?? "剪映导入完成",
             });
@@ -986,7 +1160,7 @@ public partial class MainWindow : Window
             var status = statusDocument.RootElement.GetProperty("status").GetString();
             var message = statusDocument.RootElement.GetProperty("message").GetString()
                 ?? "剪映导入处理中";
-            PostWorkflowStatus(3, status ?? "unknown", message, jobId);
+            PostWorkflowStatus(4, status ?? "unknown", message, jobId);
             if (status == "completed")
             {
                 return statusDocument.RootElement.Clone();

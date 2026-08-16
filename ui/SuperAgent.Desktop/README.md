@@ -2,7 +2,7 @@
 
 该演示版采用 WPF + WebView2：WPF 负责桌面窗口、文件夹授权、Python 服务编排和剪映 UI 自动化，React 前端负责自然语言创作、真实任务进度、预览和片段修订。
 
-当前 P0.1 已形成单项目真实闭环：配置并测试 OpenAI-compatible 文本模型、AI 结构化补全创作约束、选择或自定义主题/目标时长/叙事方式、选择素材、显示逐素材扫描与分析进度、普通话转录、由 AI 基于真实字幕推荐创作方向并生成叙事方案、用户确认后创建逻辑粗剪、FFmpeg 真实预览、片段删除/移动/裁剪、字幕同步修订，以及经用户确认后的剪映 10.7 UI 自动化导入。视频片段和对应原声以独立媒体导入，进入剪映后仍可继续精修。
+当前 P0.2 已形成分阶段真实闭环：配置并测试 OpenAI-compatible 文本模型、选择素材后独立扫描内容指纹、用户确认后执行普通话转录分析、查看逐素材状态、由 AI 基于真实字幕补全需求并推荐创作方向、确认设置后独立生成叙事方案、用户确认后创建逻辑粗剪、FFmpeg 真实预览、片段删除/移动/裁剪、字幕同步修订，以及经用户确认后的剪映 10.7 UI 自动化导入。视频片段和对应原声以独立媒体导入，进入剪映后仍可继续精修；相同内容在改名、复制或跨项目后可复用分析缓存。
 
 ## 目录
 
@@ -26,8 +26,9 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 
 - `choose-materials`：打开 Windows 素材文件夹选择器。
 - `open-material`：重新选择素材目录。
-- `start-generation`：执行扫描、转录和待确认叙事方案生成；已确认的 `constraints` 会同时参与素材建议和叙事规划。
-- `complete-requirements`：使用已保存文本模型补全结构化创作约束，用户确认前不修改当前输入。
+- `analyze-materials`：对已扫描素材执行独立转录与片段分析，不生成视频。
+- `start-generation`：在分析完成后，基于真实字幕生成待确认的创作建议，不重复扫描或转录。
+- `complete-requirements`：先读取真实字幕创作建议，再使用已保存文本模型补全结构化创作约束；用户确认前不修改当前输入。
 - `continue-with-creation-settings`：确认或跳过素材创作建议后，使用最终主题、时长和叙事方式生成方案。
 - `regenerate-narrative`：复用已分析文案，并引用上一版方案生成不同候选或不同结构的备选叙事。
 - `confirm-narrative-plan`：确认方案后创建时间线并渲染预览。
@@ -38,7 +39,7 @@ WPF 构建会把 `WebApp/dist/client` 复制到输出目录的 `web` 文件夹�
 - `test-model-settings`：使用尚未保存的参数测试模型连接。
 - `save-model-settings`：保存文本模型、语音识别和AI降级策略。
 
-宿主会返回 `materials-selected`、带 `progress/current/total/phase` 的 `workflow-status`、`requirements-completed`、`creation-suggestions-ready`、`narrative-plan-ready`、`generation-completed`、`revision-completed`、`model-settings-*`、`jianying-import-completed` 及对应失败或取消消息。剪映导入开始前必须输入当前已打开的目标草稿名称，并在原生警告框确认允许清空该草稿时间线；自动化执行期间不应操作剪映。
+宿主会返回 `materials-selected`、`materials-scanned`、`material-analysis-ready`、带 `progress/current/total/phase` 的 `workflow-status`、`requirements-completed`、`creation-suggestions-ready`、`narrative-plan-ready`、`generation-completed`、`revision-completed`、`model-settings-*`、`jianying-import-completed` 及对应失败或取消消息。剪映导入开始前必须输入当前已打开的目标草稿名称，并在原生警告框确认允许清空该草稿时间线；自动化执行期间不应操作剪映。
 
 ## P0 安全边界
 

@@ -2054,6 +2054,123 @@ def project_get_finished_video_report(project_id: str) -> dict:
 
 
 @mcp.tool()
+def project_get_material_analysis_status(
+    project_id: str,
+    enable_transcription: bool = True,
+    enable_vision: bool = False,
+) -> dict:
+    """汇总项目逐素材分析状态和可复用缓存情况。
+
+    参数:
+        project_id: 待查询的项目 ID。
+        enable_transcription: 预期分析是否启用语音转录。
+        enable_vision: 预期分析是否启用视觉分析。
+
+    返回:
+        包含项目汇总、逐素材状态、转录数量和缓存命中的字典。
+
+    异常:
+        ValueError: 项目、授权或素材扫描索引不存在或被篡改时抛出。
+        OSError: 项目或分析记录无法读取时抛出。
+    """
+    _authorized_project(project_id)
+    index = _read("materials", project_id)
+    signature = _analysis_signature(enable_transcription, enable_vision)
+    materials: list[dict] = []
+    summary = {
+        "total": 0,
+        "needs_analysis": 0,
+        "cached": 0,
+        "completed": 0,
+        "partial": 0,
+        "failed": 0,
+        "duration_ms": 0,
+    }
+    for material in index["materials"]:
+        if Path(material["path"]).suffix.lower() not in VIDEO_EXTENSIONS or not any(
+            stream["type"] == "video" for stream in material["streams"]
+        ):
+            continue
+        content_sha256 = material.get("content_sha256")
+        analysis = None
+        try:
+            analysis = MaterialAnalysis.model_validate(
+                _read("material_analyses", material["id"])
+            )
+        except ValueError:
+            pass
+        cache = None
+        if content_sha256:
+            cache_id = build_analysis_cache_id(content_sha256, signature)
+            try:
+                cache = _read("content_analysis_caches", cache_id)
+            except ValueError:
+                pass
+        if (
+            analysis is not None
+            and analysis.content_sha256 == content_sha256
+            and analysis.analysis_signature == signature
+        ):
+            status = analysis.status.value
+            capabilities = analysis.capabilities
+            cache_hit = analysis.cache_hit
+            failures = analysis.failures
+            try:
+                transcript = _read("material_transcripts", material["id"])
+                span_count = len(transcript.get("spans", []))
+            except ValueError:
+                span_count = 0
+        elif cache is not None and cache.get("status") == "completed":
+            status = "cached"
+            capabilities = [
+                AnalysisCapabilityState.model_validate(item)
+                for item in cache.get("capabilities", [])
+            ]
+            cache_hit = True
+            failures = cache.get("failures", [])
+            span_count = len(cache.get("transcript_spans", []))
+        else:
+            status = "needs_analysis"
+            capabilities = []
+            cache_hit = False
+            failures = []
+            span_count = 0
+        transcription = next(
+            (
+                state.status.value
+                for state in capabilities
+                if state.capability == AnalysisCapability.TRANSCRIPTION
+            ),
+            "pending" if enable_transcription else "disabled",
+        )
+        duration_ms = material.get("duration_ms") or 0
+        item = {
+            "material_id": material["id"],
+            "relative_path": material["relative_path"],
+            "duration_ms": duration_ms,
+            "content_sha256": content_sha256,
+            "status": status,
+            "transcription_status": transcription,
+            "sentence_or_span_count": span_count,
+            "cache_hit": cache_hit,
+            "analysis_signature": signature,
+            "failures": failures,
+        }
+        materials.append(item)
+        summary["total"] += 1
+        summary["duration_ms"] += duration_ms
+        summary[status] += 1
+    return {
+        "id": project_id,
+        "project_id": project_id,
+        "analysis_signature": signature,
+        "summary": summary,
+        "materials": materials,
+        "updated_at": index["updated_at"],
+    }
+
+
+@mcp.tool()
 def project_learn_style(
     project_id: str, content_type: str, profile_id: str = "default"
 ) -> dict:

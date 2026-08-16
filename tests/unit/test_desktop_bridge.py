@@ -20,6 +20,7 @@ def _backend() -> SimpleNamespace:
         "project_scan_materials",
         "project_analyze_materials",
         "project_get_analysis_report",
+        "project_get_material_analysis_status",
         "project_suggest_creation",
         "task_get_status",
         "task_cancel",
@@ -31,7 +32,9 @@ def _backend() -> SimpleNamespace:
         "edit_export_jianying",
     ]
     values = {
-        name: (lambda operation: lambda **params: {"operation": operation, **params})(name)
+        name: (lambda operation: lambda **params: {"operation": operation, **params})(
+            name
+        )
         for name in names
     }
     values["_safe_error_message"] = lambda error: str(error)
@@ -55,6 +58,7 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert "project.find_by_materials" in health["methods"]
     assert "config.update" in health["methods"]
     assert "ai.complete_requirements" in health["methods"]
+    assert "project.analysis_status" in health["methods"]
     assert project == {
         "operation": "project_create",
         "name": "演示",
@@ -109,7 +113,9 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         返回:
             模拟的规范化授权目录。
         """
-        calls.append(("authorize", {"materials_dir": materials_dir, "output_dir": output_dir}))
+        calls.append(
+            ("authorize", {"materials_dir": materials_dir, "output_dir": output_dir})
+        )
         return {"materials_dir": materials_dir, "output_dir": output_dir}
 
     def complete_requirements(
@@ -207,7 +213,10 @@ def test_find_project_by_materials_reuses_latest_authorized_project(tmp_path) ->
         {"id": "old", "materials_dir": str(tmp_path), "updated_at": "2026-01-01"},
         {"id": "new", "materials_dir": str(tmp_path), "updated_at": "2026-08-14"},
     ]
-    backend._authorized_project = lambda project_id: {"id": project_id, "authorized": True}
+    backend._authorized_project = lambda project_id: {
+        "id": project_id,
+        "authorized": True,
+    }
 
     result = DesktopBridge(backend).dispatch(
         "project.find_by_materials", {"materials_dir": str(tmp_path)}
@@ -216,7 +225,9 @@ def test_find_project_by_materials_reuses_latest_authorized_project(tmp_path) ->
     assert result == {"project": {"id": "new", "authorized": True}}
 
 
-def test_find_project_by_materials_skips_project_with_revoked_output_root(tmp_path) -> None:
+def test_find_project_by_materials_skips_project_with_revoked_output_root(
+    tmp_path,
+) -> None:
     """验证同素材旧项目输出授权失效时跳过旧记录而不是阻塞新建项目。
 
     参数:
@@ -234,7 +245,11 @@ def test_find_project_by_materials_skips_project_with_revoked_output_root(tmp_pa
             模拟的旧项目记录列表。
         """
         return [
-            {"id": "revoked", "materials_dir": str(tmp_path), "updated_at": "2026-08-14"}
+            {
+                "id": "revoked",
+                "materials_dir": str(tmp_path),
+                "updated_at": "2026-08-14",
+            }
         ]
 
     backend._list_records = list_records
@@ -279,9 +294,7 @@ def test_handle_request_returns_structured_error() -> None:
 
 def test_serve_handles_multiple_lines_and_invalid_json() -> None:
     """验证JSON行服务持续响应多条请求并隔离单条解析失败。"""
-    input_stream = StringIO(
-        '{"id":"1","method":"health","params":{}}\nnot-json\n'
-    )
+    input_stream = StringIO('{"id":"1","method":"health","params":{}}\nnot-json\n')
     output_stream = StringIO()
 
     serve(input_stream, output_stream, DesktopBridge(_backend()))
@@ -316,7 +329,11 @@ def test_jianying_import_runs_in_background_and_reports_status(tmp_path) -> None
             模拟的剪映任务结果。
         """
         release.wait(timeout=2)
-        return {"package": str(package_path), "project_name": project_name, "reset": reset}
+        return {
+            "package": str(package_path),
+            "project_name": project_name,
+            "reset": reset,
+        }
 
     bridge = DesktopBridge(_backend(), jianying_runner=runner)
     started = bridge.dispatch(

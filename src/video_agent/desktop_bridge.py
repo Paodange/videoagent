@@ -39,12 +39,15 @@ class DesktopBridge:
         self._jianying_runner = jianying_runner
         self._jianying_jobs: dict[str, dict[str, Any]] = {}
         self._jianying_jobs_lock = threading.Lock()
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="jianying-import")
+        self._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="jianying-import"
+        )
         self._handlers: dict[str, Callable[..., dict]] = {
             "project.create": backend.project_create,
             "project.scan": backend.project_scan_materials,
             "project.analyze": backend.project_analyze_materials,
             "project.analysis_report": backend.project_get_analysis_report,
+            "project.analysis_status": backend.project_get_material_analysis_status,
             "project.suggest_creation": backend.project_suggest_creation,
             "task.status": backend.task_get_status,
             "task.cancel": backend.task_cancel,
@@ -117,9 +120,13 @@ class DesktopBridge:
             theme = params.get("theme")
             narrative = params.get("narrative")
             target_duration_ms = params.get("target_duration_ms")
-            if not all(isinstance(item, str) for item in (requirement, theme, narrative)):
+            if not all(
+                isinstance(item, str) for item in (requirement, theme, narrative)
+            ):
                 raise ValueError("requirement、theme 和 narrative 必须是字符串")
-            if isinstance(target_duration_ms, bool) or not isinstance(target_duration_ms, int):
+            if isinstance(target_duration_ms, bool) or not isinstance(
+                target_duration_ms, int
+            ):
                 raise ValueError("target_duration_ms 必须是整数")
             return complete_desktop_requirements(
                 requirement, theme, target_duration_ms, narrative
@@ -188,7 +195,9 @@ class DesktopBridge:
             project_name: 用户确认的目标剪映草稿名称。
             reset: 是否丢弃既有导入进度重新执行。
         """
-        self._update_jianying_job(job_id, status="running", message="正在执行剪映UI自动化")
+        self._update_jianying_job(
+            job_id, status="running", message="正在执行剪映UI自动化"
+        )
         try:
             result = self._jianying_runner(package_path, project_name, reset=reset)
         except Exception as error:
@@ -320,7 +329,10 @@ def serve(
             response = {
                 "id": None,
                 "ok": False,
-                "error": {"type": type(error).__name__, "message": "桌面请求不是有效JSON"},
+                "error": {
+                    "type": type(error).__name__,
+                    "message": "桌面请求不是有效JSON",
+                },
             }
         else:
             response = bridge.handle_request(request)

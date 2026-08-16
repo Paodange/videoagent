@@ -40,8 +40,8 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 
 .workspace { grid-column: 2; width: min(1120px, calc(100vw - 286px)); height: 100vh; min-height: 0; margin: 0 auto; padding: 28px 24px 0; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; overflow: hidden; }
 .workspace-scroll { min-height: 0; overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; padding: 0 5px 18px 0; }
-.workspace-scroll::-webkit-scrollbar, .clip-list::-webkit-scrollbar, .material-list::-webkit-scrollbar { width: 8px; height: 8px; }
-.workspace-scroll::-webkit-scrollbar-thumb, .clip-list::-webkit-scrollbar-thumb, .material-list::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 8px; background: #c8ceda; background-clip: padding-box; }
+.workspace-scroll::-webkit-scrollbar, .clip-list::-webkit-scrollbar, .material-list::-webkit-scrollbar, .material-analysis-scroll::-webkit-scrollbar { width: 8px; height: 8px; }
+.workspace-scroll::-webkit-scrollbar-thumb, .clip-list::-webkit-scrollbar-thumb, .material-list::-webkit-scrollbar-thumb, .material-analysis-scroll::-webkit-scrollbar-thumb { border: 2px solid transparent; border-radius: 8px; background: #c8ceda; background-clip: padding-box; }
 .hero h1 { margin: 0; color: #172036; font-size: clamp(34px, 3vw, 45px); line-height: 1.18; letter-spacing: -1.5px; }
 .hero { padding-bottom: 18px; }
 .hero p { margin: 10px 0 0; color: var(--muted); font-size: 16px; }
@@ -94,8 +94,24 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .safeguard strong { font-size: 14px; }
 .safeguard span { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+.material-analysis-list { margin: 0 0 14px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+.material-analysis-list > header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+.material-analysis-list > header div { display: flex; align-items: baseline; gap: 10px; }
+.material-analysis-list > header strong { font-size: 14px; }
+.material-analysis-list > header span, .material-analysis-list > header small { color: var(--muted); font-size: 11px; }
+.material-analysis-scroll { max-height: 146px; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; display: grid; gap: 7px; }
+.material-analysis-scroll article { min-height: 50px; padding: 8px 10px; border: 1px solid #e5e8ee; border-radius: 8px; display: grid; grid-template-columns: 58px minmax(0, 1fr); align-items: center; gap: 10px; }
+.material-analysis-scroll article > div { min-width: 0; display: grid; gap: 4px; }
+.material-analysis-scroll article strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.material-analysis-scroll article small { color: var(--muted); font-size: 10px; }
+.material-state { padding: 4px 6px; border-radius: 12px; color: #6f7786; background: #eef0f4; text-align: center; font-size: 10px; font-weight: 750; }
+.material-state.cached { color: #3155e7; background: #eef2ff; }
+.material-state.completed { color: #197a45; background: #eaf8f0; }
+.material-state.partial { color: #8b651a; background: #fff5d8; }
+.material-state.failed { color: #9e3b44; background: #fff0f1; }
+
 .result-panel { background: #fff; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
-.progress-steps { height: 60px; padding: 0 52px; display: grid; grid-template-columns: repeat(4, 1fr); align-items: center; }
+.progress-steps { height: 60px; padding: 0 32px; display: grid; grid-template-columns: repeat(5, 1fr); align-items: center; }
 .step { display: flex; align-items: center; gap: 9px; color: #a0a6b1; font-size: 14px; }
 .step > span { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; background: #eceef2; color: #737b8a; font-weight: 700; }
 .step.active { color: var(--blue); }

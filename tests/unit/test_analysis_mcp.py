@@ -140,6 +140,46 @@ def test_scan_adds_stable_material_identity(tmp_path: Path, monkeypatch) -> None
     assert len(first["content_sha256"]) == 64
 
 
+def test_material_analysis_status_reports_pending_cached_and_completed(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证逐素材状态接口区分待分析、跨项目缓存和项目内完成状态。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    first_materials = tmp_path / "materials-a"
+    second_materials = tmp_path / "materials-b"
+    first_materials.mkdir()
+    second_materials.mkdir()
+    (first_materials / "first.mp4").write_bytes(b"shared-video")
+    (second_materials / "second.mp4").write_bytes(b"shared-video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
+    monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
+    first = server.project_create(
+        "状态项目一", str(first_materials), str(tmp_path / "output-a")
+    )
+    second = server.project_create(
+        "状态项目二", str(second_materials), str(tmp_path / "output-b")
+    )
+    _wait(server.project_scan_materials(first["id"])["id"])
+    _wait(server.project_scan_materials(second["id"])["id"])
+
+    pending = server.project_get_material_analysis_status(first["id"])
+    _wait(server.project_analyze_materials(first["id"], enable_vision=False)["id"])
+    completed = server.project_get_material_analysis_status(first["id"])
+    cached = server.project_get_material_analysis_status(second["id"])
+
+    assert pending["summary"]["needs_analysis"] == 1
+    assert completed["summary"]["completed"] == 1
+    assert completed["materials"][0]["status"] == "completed"
+    assert cached["summary"]["cached"] == 1
+    assert cached["materials"][0]["cache_hit"] is True
+
+
 def test_same_content_reuses_analysis_across_projects(
     tmp_path: Path, monkeypatch
 ) -> None:
