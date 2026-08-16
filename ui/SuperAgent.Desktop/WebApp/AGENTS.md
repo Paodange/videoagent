@@ -7,3 +7,11 @@ Before making substantial visual changes, use the Product Design plugin's `get-c
 When implementing from a selected generated mock, treat that image as the source of truth for layout, component anatomy, density, spacing, color, typography, visible content, and hierarchy.
 
 Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts/prepare-sites-build.mjs`, and `tests/sites-worker.test.mjs` intact so the same local prototype can be handed to Sites. Before a Sites handoff, run `npm run build` and `npm run test:sites`; the build must leave `dist/client/index.html`, `dist/server/index.js`, and `dist/.openai/hosting.json`.
+
+## Confirmed product decisions
+
+- Keep `AI 创作` conversation-first: one `生成视频` action automatically scans and analyzes uncached materials before narrative planning and preview generation.
+- Show high-level real-time execution progress in the conversation; do not expose private model reasoning or ask whether to exclude unanalyzed materials.
+- Keep the conversation composer and primary action fixed while the message area scrolls independently.
+- Put material status, transcript correction, preview, and clip editing in a separate `素材工作区` page.
+- Preserve the current SuperAgent blue-and-white visual language and use the confirmed generated mocks as the layout source of truth.
