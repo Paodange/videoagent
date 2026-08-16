@@ -22,10 +22,35 @@ if (-not (Test-Path (Join-Path $portable "SuperAgent.exe"))) {
     throw "PyInstaller build did not create SuperAgent.exe"
 }
 
-Write-Host "Running packaged CLI smoke check..."
-& (Join-Path $portable "SuperAgent-CLI.exe") doctor --json | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "Packaged doctor smoke check failed"
+Write-Host "Running packaged desktop bridge smoke check..."
+$bridgeStartInfo = [System.Diagnostics.ProcessStartInfo]::new()
+$bridgeStartInfo.FileName = Join-Path $portable "SuperAgent-Bridge.exe"
+$bridgeStartInfo.UseShellExecute = $false
+$bridgeStartInfo.CreateNoWindow = $true
+$bridgeStartInfo.RedirectStandardInput = $true
+$bridgeStartInfo.RedirectStandardOutput = $true
+$bridgeStartInfo.RedirectStandardError = $true
+$utf8WithoutBom = [System.Text.UTF8Encoding]::new($false)
+$bridgeStartInfo.StandardInputEncoding = $utf8WithoutBom
+$bridgeStartInfo.StandardOutputEncoding = $utf8WithoutBom
+$bridgeStartInfo.StandardErrorEncoding = $utf8WithoutBom
+$bridgeProcess = [System.Diagnostics.Process]::Start($bridgeStartInfo)
+try {
+    $bridgeProcess.StandardInput.WriteLine('{"id":"packaging-smoke","method":"health","params":{}}')
+    $bridgeProcess.StandardInput.Flush()
+    $bridgeResponseTask = $bridgeProcess.StandardOutput.ReadLineAsync()
+    if (-not $bridgeResponseTask.Wait([TimeSpan]::FromSeconds(30))) {
+        throw "Packaged desktop bridge smoke check timed out"
+    }
+    $bridgeResponse = $bridgeResponseTask.Result | ConvertFrom-Json
+    if (-not $bridgeResponse.ok -or $bridgeResponse.result.protocol_version -ne 1) {
+        throw "Packaged desktop bridge smoke check failed"
+    }
+} finally {
+    if (-not $bridgeProcess.HasExited) {
+        $bridgeProcess.Kill($true)
+    }
+    $bridgeProcess.Dispose()
 }
 
 if ($SkipInstaller) {

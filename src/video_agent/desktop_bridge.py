@@ -343,8 +343,13 @@ def serve(
 
 
 def main() -> None:
-    """应用安装版环境并启动桌面JSON行桥接服务。"""
+    """应用安装版环境，固定 UTF-8 通信编码并启动桌面 JSON 行桥接服务。"""
     apply_desktop_environment()
+    # PyInstaller 的 Windows 控制台程序会继承系统代码页，必须显式固定编码，
+    # 否则 WPF 按 UTF-8 读取桥接响应时会把中文消息显示为乱码。
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     serve(sys.stdin, sys.stdout, DesktopBridge())
 
 
