@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from time import monotonic, sleep
 
@@ -64,7 +65,9 @@ def _fake_detect(path: Path, duration_ms: int):
     return (
         [(0, duration_ms, SegmentKind.WHOLE_VIDEO)],
         AnalysisCapabilityState(
-            capability="shot_detection", status=CapabilityStatus.UNAVAILABLE, detail=detail
+            capability="shot_detection",
+            status=CapabilityStatus.UNAVAILABLE,
+            detail=detail,
         ),
         [detail],
     )
@@ -121,7 +124,9 @@ def test_scan_adds_stable_material_identity(tmp_path: Path, monkeypatch) -> None
     video.write_bytes(b"video")
     monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(server, "probe_media", _fake_probe)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
 
     _wait(server.project_scan_materials(project["id"])["id"])
     first = server._read("materials", project["id"])["materials"][0]
@@ -131,6 +136,177 @@ def test_scan_adds_stable_material_identity(tmp_path: Path, monkeypatch) -> None
     assert first["id"] == second["id"]
     assert first["relative_path"] == "nested/video.mp4"
     assert first["mtime_ns"] == video.stat().st_mtime_ns
+    assert first["hash_algorithm"] == "sha256"
+    assert len(first["content_sha256"]) == 64
+
+
+def test_same_content_reuses_analysis_across_projects(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证同一文件内容在不同项目和路径下复用完整分析。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    calls: list[Path] = []
+
+    def tracking_detect(path: Path, duration_ms: int):
+        """记录实际镜头分析调用并返回固定结果。
+
+        参数:
+            path: 被分析的视频路径。
+            duration_ms: 视频时长，单位为毫秒。
+
+        返回:
+            固定的整段视频分析结果。
+        """
+        calls.append(path)
+        return _fake_detect(path, duration_ms)
+
+    first_materials = tmp_path / "materials-a"
+    second_materials = tmp_path / "materials-b"
+    first_materials.mkdir()
+    second_materials.mkdir()
+    (first_materials / "original.mp4").write_bytes(b"same-content")
+    (second_materials / "renamed.mp4").write_bytes(b"same-content")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    monkeypatch.setattr(server, "detect_video_segments", tracking_detect)
+    monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
+    first = server.project_create(
+        "项目一", str(first_materials), str(tmp_path / "output-a")
+    )
+    second = server.project_create(
+        "项目二", str(second_materials), str(tmp_path / "output-b")
+    )
+
+    _wait(server.project_scan_materials(first["id"])["id"])
+    _wait(server.project_scan_materials(second["id"])["id"])
+    first_result = _wait(server.project_analyze_materials(first["id"])["id"])
+    second_result = _wait(server.project_analyze_materials(second["id"])["id"])
+    second_analysis = next(
+        item
+        for item in server._list_records("material_analyses")
+        if item["project_id"] == second["id"]
+    )
+    second_segment = server._read(
+        "material_segments", second_analysis["segment_ids"][0]
+    )
+
+    assert first_result["result"]["analyzed"] == 1
+    assert second_result["result"]["reused"] == 1
+    assert len(calls) == 1
+    assert second_analysis["cache_hit"] is True
+    assert Path(second_segment["keyframe_path"]).is_relative_to(
+        tmp_path / "output-b" / "analysis"
+    )
+
+
+def test_content_change_with_same_size_and_mtime_invalidates_analysis(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证文件大小和时间未变但内容变化时不会错误跳过分析。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    calls: list[Path] = []
+
+    def tracking_detect(path: Path, duration_ms: int):
+        """记录实际镜头分析调用并返回固定结果。
+
+        参数:
+            path: 被分析的视频路径。
+            duration_ms: 视频时长，单位为毫秒。
+
+        返回:
+            固定的整段视频分析结果。
+        """
+        calls.append(path)
+        return _fake_detect(path, duration_ms)
+
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    video = materials / "video.mp4"
+    video.write_bytes(b"content-a")
+    original_mtime = video.stat().st_mtime_ns
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    monkeypatch.setattr(server, "detect_video_segments", tracking_detect)
+    monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
+    project = server.project_create(
+        "内容变化项目", str(materials), str(tmp_path / "output")
+    )
+    _wait(server.project_scan_materials(project["id"])["id"])
+    _wait(server.project_analyze_materials(project["id"])["id"])
+
+    video.write_bytes(b"content-b")
+    os.utime(video, ns=(original_mtime, original_mtime))
+    _wait(server.project_scan_materials(project["id"])["id"])
+    rebuilt = _wait(server.project_analyze_materials(project["id"])["id"])
+
+    assert rebuilt["result"]["analyzed"] == 1
+    assert rebuilt["result"]["skipped"] == 0
+    assert rebuilt["result"]["reused"] == 0
+    assert len(calls) == 2
+
+
+def test_analysis_configuration_change_and_force_bypass_cache(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证模型配置变化和强制分析均绕过已有内容缓存。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    calls: list[Path] = []
+
+    def tracking_detect(path: Path, duration_ms: int):
+        """记录实际镜头分析调用并返回固定结果。
+
+        参数:
+            path: 被分析的视频路径。
+            duration_ms: 视频时长，单位为毫秒。
+
+        返回:
+            固定的整段视频分析结果。
+        """
+        calls.append(path)
+        return _fake_detect(path, duration_ms)
+
+    def unavailable_transcriber():
+        """模拟配置存在但当前无法创建转录器。
+
+        返回:
+            始终返回空值，表示能力不可用。
+        """
+        return None
+
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "video.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    monkeypatch.setattr(server, "detect_video_segments", tracking_detect)
+    monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
+    project = server.project_create(
+        "配置变化项目", str(materials), str(tmp_path / "output")
+    )
+    _wait(server.project_scan_materials(project["id"])["id"])
+    _wait(server.project_analyze_materials(project["id"])["id"])
+
+    monkeypatch.setenv("VIDEO_AGENT_WHISPER_MODEL", "small")
+    monkeypatch.setattr(server, "_create_transcriber", unavailable_transcriber)
+    changed = _wait(server.project_analyze_materials(project["id"])["id"])
+    forced = _wait(server.project_analyze_materials(project["id"], force=True)["id"])
+
+    assert changed["result"]["analyzed"] == 1
+    assert changed["result"]["reused"] == 0
+    assert forced["result"]["analyzed"] == 1
+    assert len(calls) == 3
 
 
 def test_analyze_persists_segments_skips_unchanged_and_force_rebuilds(
@@ -149,7 +325,9 @@ def test_analyze_persists_segments_skips_unchanged_and_force_rebuilds(
     monkeypatch.setattr(server, "probe_media", _fake_probe)
     monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
     monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
 
     first = _wait(server.project_analyze_materials(project["id"])["id"])
@@ -164,9 +342,13 @@ def test_analyze_persists_segments_skips_unchanged_and_force_rebuilds(
     assert forced["result"]["analyzed"] == 1
     assert report == forced["result"]
     assert segment["kind"] == "whole_video"
-    assert Path(segment["keyframe_path"]).is_relative_to(tmp_path / "output" / "analysis")
+    assert Path(segment["keyframe_path"]).is_relative_to(
+        tmp_path / "output" / "analysis"
+    )
     assert analysis["capabilities"][0]["status"] == "unavailable"
-    capability = {item["capability"]: item["status"] for item in analysis["capabilities"]}
+    capability = {
+        item["capability"]: item["status"] for item in analysis["capabilities"]
+    }
     assert capability["transcription"] == "unavailable"
     assert capability["visual_analysis"] == "unavailable"
     assert capability["retrieval"] == "available"
@@ -210,7 +392,9 @@ def test_analyze_isolates_single_material_failure(tmp_path: Path, monkeypatch) -
         return _fake_detect(path, duration_ms)
 
     monkeypatch.setattr(server, "detect_video_segments", selective_detect)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
 
     completed = _wait(server.project_analyze_materials(project["id"])["id"])
@@ -237,7 +421,9 @@ def test_rebuild_removes_old_segments_and_keyframes_after_boundary_change(
     monkeypatch.setattr(server, "probe_media", _fake_probe)
     monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
     monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
     _wait(server.project_analyze_materials(project["id"])["id"])
     old_segment = server._list_records("material_segments")[0]
@@ -256,7 +442,11 @@ def test_rebuild_removes_old_segments_and_keyframes_after_boundary_change(
             两个整段类型的测试片段和能力状态。
         """
         _, capability, limitations = _fake_detect(path, duration_ms)
-        return [(0, 800, SegmentKind.WHOLE_VIDEO), (800, 2000, SegmentKind.WHOLE_VIDEO)], capability, limitations
+        return (
+            [(0, 800, SegmentKind.WHOLE_VIDEO), (800, 2000, SegmentKind.WHOLE_VIDEO)],
+            capability,
+            limitations,
+        )
 
     def flexible_extract(source: Path, at_ms: int, output: Path) -> Path:
         """模拟任意片段中点抽帧成功。
@@ -278,12 +468,16 @@ def test_rebuild_removes_old_segments_and_keyframes_after_boundary_change(
     _wait(server.project_analyze_materials(project["id"], force=True)["id"])
 
     assert len(server._list_records("material_segments")) == 2
-    assert old_segment["id"] not in {item["id"] for item in server._list_records("material_segments")}
+    assert old_segment["id"] not in {
+        item["id"] for item in server._list_records("material_segments")
+    }
     assert not old_keyframe.exists()
     assert not orphan.exists()
 
 
-def test_failed_and_partial_unchanged_analyses_are_retried(tmp_path: Path, monkeypatch) -> None:
+def test_failed_and_partial_unchanged_analyses_are_retried(
+    tmp_path: Path, monkeypatch
+) -> None:
     """验证未变化的 FAILED 和 PARTIAL 分析都会自动重试。
 
     参数:
@@ -295,7 +489,9 @@ def test_failed_and_partial_unchanged_analyses_are_retried(tmp_path: Path, monke
     (materials / "video.mp4").write_bytes(b"video")
     monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(server, "probe_media", _fake_probe)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
     attempts = 0
 
@@ -319,7 +515,11 @@ def test_failed_and_partial_unchanged_analyses_are_retried(tmp_path: Path, monke
         return _fake_detect(path, duration_ms)
 
     monkeypatch.setattr(server, "detect_video_segments", retry_detect)
-    monkeypatch.setattr(server, "extract_keyframe", lambda source, at_ms, output: (_ for _ in ()).throw(RuntimeError("抽帧失败")))
+    monkeypatch.setattr(
+        server,
+        "extract_keyframe",
+        lambda source, at_ms, output: (_ for _ in ()).throw(RuntimeError("抽帧失败")),
+    )
     failed = _wait(server.project_analyze_materials(project["id"])["id"])
     partial = _wait(server.project_analyze_materials(project["id"])["id"])
     monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
@@ -333,7 +533,9 @@ def test_failed_and_partial_unchanged_analyses_are_retried(tmp_path: Path, monke
     assert server._list_records("material_analyses")[0]["status"] == "completed"
 
 
-def test_failed_rebuild_removes_previous_segments_and_keyframes(tmp_path: Path, monkeypatch) -> None:
+def test_failed_rebuild_removes_previous_segments_and_keyframes(
+    tmp_path: Path, monkeypatch
+) -> None:
     """验证重建失败后旧片段记录和关键帧不会继续残留。
 
     参数:
@@ -347,7 +549,9 @@ def test_failed_rebuild_removes_previous_segments_and_keyframes(tmp_path: Path, 
     monkeypatch.setattr(server, "probe_media", _fake_probe)
     monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
     monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
     _wait(server.project_analyze_materials(project["id"])["id"])
     old_keyframe = Path(server._list_records("material_segments")[0]["keyframe_path"])
@@ -376,7 +580,9 @@ def test_failed_rebuild_removes_previous_segments_and_keyframes(tmp_path: Path, 
     assert not old_keyframe.exists()
 
 
-def test_analyze_cleans_removed_material_records_and_keyframes(tmp_path: Path, monkeypatch) -> None:
+def test_analyze_cleans_removed_material_records_and_keyframes(
+    tmp_path: Path, monkeypatch
+) -> None:
     """验证重扫移除视频后分析任务清理其记录和关键帧。
 
     参数:
@@ -391,7 +597,9 @@ def test_analyze_cleans_removed_material_records_and_keyframes(tmp_path: Path, m
     monkeypatch.setattr(server, "probe_media", _fake_probe)
     monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
     monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
     _wait(server.project_analyze_materials(project["id"])["id"])
     keyframe = Path(server._list_records("material_segments")[0]["keyframe_path"])
@@ -424,7 +632,9 @@ def test_cleanup_rejects_keyframe_outside_authorized_analysis_dir(
     monkeypatch.setattr(server, "probe_media", _fake_probe)
     monkeypatch.setattr(server, "detect_video_segments", _fake_detect)
     monkeypatch.setattr(server, "extract_keyframe", _fake_extract)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
     _wait(server.project_analyze_materials(project["id"])["id"])
     segment = server._list_records("material_segments")[0]
@@ -463,7 +673,11 @@ def test_analyze_integrates_transcription_and_isolates_visual_segment_failure(
             两个片段及基础镜头检测状态。
         """
         _, capability, limits = _fake_detect(path, duration_ms)
-        return [(0, 1000, SegmentKind.SHOT), (1000, 2000, SegmentKind.SHOT)], capability, limits
+        return (
+            [(0, 1000, SegmentKind.SHOT), (1000, 2000, SegmentKind.SHOT)],
+            capability,
+            limits,
+        )
 
     def extract(source: Path, at_ms: int, output: Path) -> Path:
         """模拟抽取任意关键帧。
@@ -527,7 +741,9 @@ def test_analyze_integrates_transcription_and_isolates_visual_segment_failure(
             return VisualObservation.model_validate(
                 {
                     "summary": "室内人物",
-                    "tags": [{"name": "人物", "source": "fake-vision", "confidence": 0.8}],
+                    "tags": [
+                        {"name": "人物", "source": "fake-vision", "confidence": 0.8}
+                    ],
                     "confidence": 0.9,
                 }
             )
@@ -538,14 +754,20 @@ def test_analyze_integrates_transcription_and_isolates_visual_segment_failure(
     monkeypatch.setattr(server, "extract_keyframe", extract)
     monkeypatch.setattr(server, "_create_transcriber", lambda: transcriber)
     monkeypatch.setattr(server, "_create_visual_analyzer", lambda: visual_analyzer)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
 
     report = _wait(server.project_analyze_materials(project["id"])["id"])["result"]
     analysis = server._list_records("material_analyses")[0]
-    segments = sorted(server._list_records("material_segments"), key=lambda item: item["index"])
+    segments = sorted(
+        server._list_records("material_segments"), key=lambda item: item["index"]
+    )
     transcript_record = server._list_records("material_transcripts")[0]
-    capability = {item["capability"]: item["status"] for item in analysis["capabilities"]}
+    capability = {
+        item["capability"]: item["status"] for item in analysis["capabilities"]
+    }
 
     assert transcriber.calls == 1
     assert transcript_record["spans"] == [
@@ -603,13 +825,17 @@ def test_transcription_failure_keeps_base_segments(tmp_path: Path, monkeypatch) 
             raise RuntimeError("模型失败")
 
     monkeypatch.setattr(server, "_create_transcriber", FailedTranscriber)
-    project = server.project_create("分析项目", str(materials), str(tmp_path / "output"))
+    project = server.project_create(
+        "分析项目", str(materials), str(tmp_path / "output")
+    )
     _wait(server.project_scan_materials(project["id"])["id"])
 
     _wait(server.project_analyze_materials(project["id"], enable_vision=False)["id"])
     analysis = server._list_records("material_analyses")[0]
     segment = server._list_records("material_segments")[0]
-    capability = {item["capability"]: item["status"] for item in analysis["capabilities"]}
+    capability = {
+        item["capability"]: item["status"] for item in analysis["capabilities"]
+    }
 
     assert segment["transcript"] is None
     assert analysis["status"] == "partial"
@@ -631,11 +857,15 @@ def test_transcription_failure_keeps_base_segments(tmp_path: Path, monkeypatch) 
 
     monkeypatch.setattr(server, "_create_transcriber", EmptyTranscriber)
     _wait(
-        server.project_analyze_materials(project["id"], force=True, enable_vision=False)["id"]
+        server.project_analyze_materials(
+            project["id"], force=True, enable_vision=False
+        )["id"]
     )
     analysis = server._list_records("material_analyses")[0]
     segment = server._list_records("material_segments")[0]
-    capability = {item["capability"]: item["status"] for item in analysis["capabilities"]}
+    capability = {
+        item["capability"]: item["status"] for item in analysis["capabilities"]
+    }
 
     assert segment["transcript"] is None
     assert analysis["status"] == "completed"

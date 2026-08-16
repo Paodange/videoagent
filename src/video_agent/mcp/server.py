@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -30,7 +31,10 @@ from video_agent.analysis import (
     MaterialAnalysis,
     MaterialAnalysisStatus,
     MaterialSegment,
+    build_analysis_cache_id,
+    build_analysis_signature,
     detect_video_segments,
+    hash_file_sha256,
     sample_keyframe_positions,
     stable_segment_id,
 )
@@ -310,6 +314,37 @@ def _material_id(project_id: str, relative_path: str) -> str:
     """
     digest = sha256(f"{project_id}\0{relative_path}".encode()).hexdigest()
     return f"material_{digest}"
+
+
+def _analysis_signature(enable_transcription: bool, enable_vision: bool) -> str:
+    """生成当前素材分析能力与模型配置的稳定签名。
+
+    参数:
+        enable_transcription: 本次是否启用语音转录。
+        enable_vision: 本次是否启用视觉分析。
+
+    返回:
+        不含凭据的分析配置 SHA-256 签名。
+    """
+    whisper = FasterWhisperConfig.from_env() if enable_transcription else None
+    vision = VisualAnalyzerConfig.from_env() if enable_vision else None
+    return build_analysis_signature(
+        {
+            "segmentation": "scene_detection_v1",
+            "keyframe_sampling": "multi_frame_v1",
+            "transcription": {
+                "enabled": enable_transcription,
+                "model": whisper.model_name if whisper else None,
+                "device": whisper.device if whisper else None,
+                "compute_type": whisper.compute_type if whisper else None,
+            },
+            "vision": {
+                "enabled": enable_vision,
+                "base_url": vision.base_url if vision else None,
+                "model": vision.model if vision else None,
+            },
+        }
+    )
 
 
 def _style_pointer_id(project_id: str, profile_id: str) -> str:
@@ -738,6 +773,195 @@ def _list_records(kind: str) -> list[dict]:
     """
     with _STATE_LOCK:
         return SQLiteRecordStore(_data_dir()).list_records(kind)
+
+
+def _analysis_cache_dir(cache_id: str) -> Path:
+    """获取指定内容分析缓存的受控文件目录。
+
+    参数:
+        cache_id: 由内容指纹和分析签名生成的缓存 ID。
+
+    返回:
+        本地数据目录中的缓存文件绝对路径。
+
+    异常:
+        ValueError: 缓存 ID 包含路径字符时抛出。
+        OSError: 缓存目录无法创建时抛出。
+    """
+    if Path(cache_id).name != cache_id:
+        raise ValueError("分析缓存 ID 不得包含路径字符")
+    path = (_data_dir() / "analysis-cache" / cache_id).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _persist_analysis_cache(
+    analysis: MaterialAnalysis,
+    segments: list[MaterialSegment],
+    transcript_spans: list[TranscriptSpan],
+) -> None:
+    """将已完成分析转换为不绑定项目路径的跨项目缓存。
+
+    参数:
+        analysis: 已完成且含内容指纹和配置签名的素材分析。
+        segments: 当前素材的全部可信片段。
+        transcript_spans: 当前素材的逐句转录结果。
+
+    异常:
+        ValueError: 分析状态或缓存身份不满足持久化条件时抛出。
+        OSError: 关键帧或缓存目录无法复制时抛出。
+    """
+    if (
+        analysis.status != MaterialAnalysisStatus.COMPLETED
+        or analysis.content_sha256 is None
+        or analysis.analysis_signature is None
+    ):
+        raise ValueError("仅允许缓存具有内容指纹和配置签名的完整分析")
+    cache_id = build_analysis_cache_id(
+        analysis.content_sha256, analysis.analysis_signature
+    )
+    cache_dir = _analysis_cache_dir(cache_id)
+    cached_segments: list[dict] = []
+    for segment in segments:
+        payload = segment.model_dump(
+            mode="json", exclude={"id", "project_id", "material_id"}
+        )
+        keyframe_path = payload.pop("keyframe_path")
+        cached_keyframe = None
+        if keyframe_path:
+            cached_path = cache_dir / f"segment_{segment.index}.jpg"
+            shutil.copy2(Path(keyframe_path), cached_path)
+            cached_keyframe = cached_path.name
+        payload["cached_keyframe"] = cached_keyframe
+        cached_segments.append(payload)
+    now = _now()
+    try:
+        existing = _read("content_analysis_caches", cache_id)
+    except ValueError:
+        existing = {}
+    _write(
+        "content_analysis_caches",
+        {
+            "id": cache_id,
+            "content_sha256": analysis.content_sha256,
+            "analysis_signature": analysis.analysis_signature,
+            "status": analysis.status,
+            "capabilities": [
+                item.model_dump(mode="json") for item in analysis.capabilities
+            ],
+            "segments": cached_segments,
+            "transcript_spans": [
+                span.model_dump(mode="json") for span in transcript_spans
+            ],
+            "limitations": analysis.limitations,
+            "failures": analysis.failures,
+            "created_at": existing.get("created_at", now),
+            "updated_at": now,
+            "last_hit_at": existing.get("last_hit_at"),
+            "hit_count": existing.get("hit_count", 0),
+        },
+    )
+
+
+def _restore_analysis_cache(
+    *,
+    project_id: str,
+    material: dict,
+    analysis_signature: str,
+    analysis_dir: Path,
+) -> MaterialAnalysis | None:
+    """尝试将跨项目内容缓存恢复为当前项目的分析记录。
+
+    参数:
+        project_id: 当前项目 ID。
+        material: 当前扫描索引中的素材记录。
+        analysis_signature: 本次分析配置签名。
+        analysis_dir: 当前项目授权输出目录内的分析目录。
+
+    返回:
+        缓存命中时返回重建后的素材分析，否则返回空值。
+
+    异常:
+        OSError: 缓存关键帧或项目分析目录无法读取或写入时抛出。
+        pydantic.ValidationError: 缓存结构被篡改时抛出。
+    """
+    content_sha256 = material["content_sha256"]
+    cache_id = build_analysis_cache_id(content_sha256, analysis_signature)
+    try:
+        cache = _read("content_analysis_caches", cache_id)
+    except ValueError:
+        return None
+    if (
+        cache.get("content_sha256") != content_sha256
+        or cache.get("analysis_signature") != analysis_signature
+        or cache.get("status") != MaterialAnalysisStatus.COMPLETED
+    ):
+        return None
+    material_id = material["id"]
+    cache_dir = _analysis_cache_dir(cache_id)
+    segment_ids: list[str] = []
+    for cached in cache["segments"]:
+        index = cached["index"]
+        segment_id = stable_segment_id(
+            material_id, index, cached["start_ms"], cached["end_ms"]
+        )
+        cached_keyframe = cached.get("cached_keyframe")
+        keyframe_path = None
+        if cached_keyframe:
+            source = (cache_dir / Path(cached_keyframe).name).resolve()
+            destination = _require_within(
+                analysis_dir / material_id / f"{segment_id}.jpg", analysis_dir
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+            keyframe_path = str(destination)
+        payload = {
+            key: value for key, value in cached.items() if key != "cached_keyframe"
+        }
+        segment = MaterialSegment(
+            **payload,
+            id=segment_id,
+            project_id=project_id,
+            material_id=material_id,
+            keyframe_path=keyframe_path,
+        )
+        _write("material_segments", segment.model_dump(mode="json"))
+        segment_ids.append(segment_id)
+    spans = [TranscriptSpan.model_validate(item) for item in cache["transcript_spans"]]
+    if spans:
+        _write(
+            "material_transcripts",
+            {
+                "id": material_id,
+                "project_id": project_id,
+                "material_id": material_id,
+                "spans": [span.model_dump(mode="json") for span in spans],
+            },
+        )
+    analysis = MaterialAnalysis(
+        id=material_id,
+        project_id=project_id,
+        material_id=material_id,
+        relative_path=material["relative_path"],
+        size_bytes=material["size_bytes"],
+        mtime_ns=material["mtime_ns"],
+        content_sha256=content_sha256,
+        analysis_signature=analysis_signature,
+        cache_hit=True,
+        status=cache["status"],
+        capabilities=cache["capabilities"],
+        segment_ids=segment_ids,
+        limitations=cache["limitations"],
+        failures=cache["failures"],
+        analyzed_at=_now(),
+    )
+    _write("material_analyses", analysis.model_dump(mode="json"))
+    cache.update(
+        last_hit_at=_now(),
+        hit_count=int(cache.get("hit_count", 0)) + 1,
+    )
+    _write("content_analysis_caches", cache)
+    return analysis
 
 
 def _clear_material_analysis(
@@ -1171,10 +1395,14 @@ def project_scan_materials(project_id: str) -> dict:
                     id=_material_id(project_id, relative_path),
                     relative_path=relative_path,
                     mtime_ns=path.stat().st_mtime_ns,
+                    content_sha256=hash_file_sha256(path),
+                    hash_algorithm="sha256",
                 )
                 materials.append(material)
             except Exception as error:
-                failures.append({"path": str(path), "error": _safe_error_message(error)})
+                failures.append(
+                    {"path": str(path), "error": _safe_error_message(error)}
+                )
         index = {
             "id": project_id,
             "materials": materials,
@@ -1225,14 +1453,13 @@ def project_analyze_materials(
         project = _authorized_project(project_id)
         transcriber = _create_transcriber() if enable_transcription else None
         visual_analyzer, visual_denial = (
-            _create_project_visual_analyzer(project)
-            if enable_vision
-            else (None, None)
+            _create_project_visual_analyzer(project) if enable_vision else (None, None)
         )
         materials_dir = Path(project["materials_dir"])
         output_dir = Path(project["output_dir"])
         analysis_dir = _require_within(output_dir / "analysis", output_dir)
         analysis_dir.mkdir(parents=True, exist_ok=True)
+        analysis_signature = _analysis_signature(enable_transcription, enable_vision)
         index = _read("materials", project_id)
         videos = [
             item
@@ -1243,7 +1470,7 @@ def project_analyze_materials(
         _update_task_progress(
             task["id"], 0, len(videos), "analysis", f"准备分析 {len(videos)} 个视频素材"
         )
-        analyzed = skipped = failed = 0
+        analyzed = skipped = reused = failed = 0
         failures: list[dict[str, str]] = []
         limitations: set[str] = {"尚无向量或模型语义片段检索"}
         if enable_transcription and transcriber is None:
@@ -1288,8 +1515,8 @@ def project_analyze_materials(
                     if (
                         existing is not None
                         and existing.status == MaterialAnalysisStatus.COMPLETED
-                        and existing.size_bytes == material["size_bytes"]
-                        and existing.mtime_ns == material["mtime_ns"]
+                        and existing.content_sha256 == material.get("content_sha256")
+                        and existing.analysis_signature == analysis_signature
                         and (
                             transcriber is None
                             or any(
@@ -1318,6 +1545,17 @@ def project_analyze_materials(
                             )
                         continue
 
+                    cached = _restore_analysis_cache(
+                        project_id=project_id,
+                        material=material,
+                        analysis_signature=analysis_signature,
+                        analysis_dir=analysis_dir,
+                    )
+                    if cached is not None:
+                        reused += 1
+                        limitations.update(cached.limitations)
+                        continue
+
                 # 重建前撤销旧片段，确保失败或边界变化后旧结果不会进入后续检索。
                 _clear_material_analysis(
                     material_id, analysis_dir, delete_analysis=False
@@ -1338,6 +1576,7 @@ def project_analyze_materials(
                         else "本次分析未启用视觉分析能力"
                     )
                 segment_ids: list[str] = []
+                segment_records: list[MaterialSegment] = []
                 keyframe_failures: list[str] = []
                 optional_failures: list[str] = []
                 transcript_spans: list[TranscriptSpan] = []
@@ -1496,6 +1735,7 @@ def project_analyze_materials(
                     )
                     _write("material_segments", segment.model_dump(mode="json"))
                     segment_ids.append(segment_id)
+                    segment_records.append(segment)
 
                 keyframe_capability = AnalysisCapabilityState(
                     capability=AnalysisCapability.KEYFRAME_EXTRACTION,
@@ -1552,6 +1792,8 @@ def project_analyze_materials(
                     relative_path=material["relative_path"],
                     size_bytes=material["size_bytes"],
                     mtime_ns=material["mtime_ns"],
+                    content_sha256=material["content_sha256"],
+                    analysis_signature=analysis_signature,
                     status=(
                         MaterialAnalysisStatus.PARTIAL
                         if all_failures
@@ -1570,6 +1812,8 @@ def project_analyze_materials(
                     analyzed_at=_now(),
                 )
                 _write("material_analyses", analysis.model_dump(mode="json"))
+                if analysis.status == MaterialAnalysisStatus.COMPLETED:
+                    _persist_analysis_cache(analysis, segment_records, transcript_spans)
                 limitations.update(material_limits)
                 if keyframe_failures:
                     limitations.add("部分片段未能抽取关键帧")
@@ -1592,6 +1836,8 @@ def project_analyze_materials(
                     relative_path=material["relative_path"],
                     size_bytes=material["size_bytes"],
                     mtime_ns=material["mtime_ns"],
+                    content_sha256=material.get("content_sha256"),
+                    analysis_signature=analysis_signature,
                     status=MaterialAnalysisStatus.FAILED,
                     capabilities=[
                         AnalysisCapabilityState(
@@ -1629,6 +1875,7 @@ def project_analyze_materials(
             total=len(videos),
             analyzed=analyzed,
             skipped=skipped,
+            reused=reused,
             failed=failed,
             material_analysis_ids=analysis_ids,
             failures=failures,
@@ -1637,7 +1884,7 @@ def project_analyze_materials(
         )
         _write("analysis_reports", report.model_dump(mode="json"))
         return (
-            f"分析完成，处理 {analyzed} 个，跳过 {skipped} 个，失败 {failed} 个",
+            f"分析完成，处理 {analyzed} 个，复用 {reused} 个，跳过 {skipped} 个，失败 {failed} 个",
             report.model_dump(mode="json"),
         )
 
@@ -2774,7 +3021,10 @@ def _build_logical_plan(
     try:
         gateway, model_denial = _create_model_gateway()
     except Exception as error:
-        gateway, model_denial = None, f"{type(error).__name__}: {_safe_error_message(error)}"
+        gateway, model_denial = (
+            None,
+            f"{type(error).__name__}: {_safe_error_message(error)}",
+        )
     if gateway is not None:
         started = monotonic()
         try:
@@ -2968,7 +3218,9 @@ def _create_logical_edit_record(
     if not video_clips:
         raise ValueError("逻辑规划没有选出可用的完整句候选")
     first_material = material_by_id[passage_by_id[plan.slots[0].passage_id].material_id]
-    first_stream = next(item for item in first_material["streams"] if item["type"] == "video")
+    first_stream = next(
+        item for item in first_material["streams"] if item["type"] == "video"
+    )
     timeline = Timeline(
         id=f"timeline_{uuid4().hex}",
         canvas=Canvas(
@@ -3063,11 +3315,16 @@ def edit_revise(edit_id: str, reason: str, operations: list[dict]) -> dict:
             if operation.source_start_ms is not None
             else clip.source_start_ms
         )
-        if material is None or source_start_ms + operation.duration_ms > material["duration_ms"]:
+        if (
+            material is None
+            or source_start_ms + operation.duration_ms > material["duration_ms"]
+        ):
             raise ValueError(f"修订裁剪范围越过可信素材时长: {operation.clip_id}")
 
     replacement_clips = {}
-    for segment in _trusted_project_segments(project["id"], list(materials_by_id.values())):
+    for segment in _trusted_project_segments(
+        project["id"], list(materials_by_id.values())
+    ):
         material = materials_by_id[segment["material_id"]]
         duration_ms = segment["end_ms"] - segment["start_ms"]
         replacement_clips[segment["id"]] = Clip(

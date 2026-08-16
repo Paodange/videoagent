@@ -110,6 +110,9 @@ class MaterialAnalysis(BaseModel):
     relative_path: str
     size_bytes: int = Field(ge=0)
     mtime_ns: int = Field(ge=0)
+    content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    analysis_signature: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    cache_hit: bool = False
     status: MaterialAnalysisStatus
     capabilities: list[AnalysisCapabilityState]
     segment_ids: list[str]
@@ -128,6 +131,7 @@ class AnalysisReport(BaseModel):
     total: int = Field(ge=0)
     analyzed: int = Field(ge=0)
     skipped: int = Field(ge=0)
+    reused: int = Field(default=0, ge=0)
     failed: int = Field(ge=0)
     material_analysis_ids: list[str]
     failures: list[dict[str, str]] = Field(default_factory=list)
