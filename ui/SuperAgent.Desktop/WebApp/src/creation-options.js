@@ -22,3 +22,23 @@ export function millisecondsToDurationInput(milliseconds) {
   const seconds = durationToMilliseconds(milliseconds / 1000) / 1000;
   return Number.isInteger(seconds) ? String(seconds) : seconds.toFixed(1);
 }
+
+/**
+ * 规范化用户确认的创作约束，避免向宿主发送空值、重复项或超长列表。
+ * @param {unknown} values 模型返回或界面保存的约束值。
+ * @returns {string[]} 最多12项、每项最多160字符的去重约束。
+ */
+export function normalizeCreativeConstraints(values) {
+  if (!Array.isArray(values)) return [];
+  const constraints = [];
+  const seen = new Set();
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const normalized = value.trim().slice(0, 160);
+    if (!normalized || seen.has(normalized)) continue;
+    constraints.push(normalized);
+    seen.add(normalized);
+    if (constraints.length === 12) break;
+  }
+  return constraints;
+}

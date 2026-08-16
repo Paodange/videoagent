@@ -311,9 +311,25 @@ public partial class MainWindow : Window
             return;
         }
 
-        var theme = GetOptionalString(message, "theme", "未指定");
-        var narrative = GetOptionalString(message, "narrative", "故事叙述");
-        var enrichedRequirement = $"主题：{theme}；叙事方式：{narrative}；用户需求：{requirement}";
+        string theme;
+        string narrative;
+        string enrichedRequirement;
+        try
+        {
+            theme = GetOptionalString(message, "theme", "未指定");
+            narrative = GetOptionalString(message, "narrative", "故事叙述");
+            var constraints = GetOptionalStringArray(message, "constraints");
+            enrichedRequirement = BuildEnrichedRequirement(
+                requirement,
+                theme,
+                narrative,
+                constraints);
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+            return;
+        }
         var outputDirectory = Path.Combine(
             _mediaRoot,
             DateTime.Now.ToString("yyyyMMdd-HHmmss"));
@@ -387,7 +403,7 @@ public partial class MainWindow : Window
                     new
                     {
                         project_id = projectId,
-                        requirement,
+                        requirement = enrichedRequirement,
                         theme,
                         target_duration_ms = targetDurationMs,
                         narrative,
@@ -525,10 +541,25 @@ public partial class MainWindow : Window
             }
             var theme = GetOptionalString(message, "theme", "未指定");
             var narrative = GetOptionalString(message, "narrative", "故事叙述");
-            var enrichedRequirement = $"主题：{theme}；叙事方式：{narrative}；用户需求：{requirement}";
+            var constraints = GetOptionalStringArray(message, "constraints");
+            var enrichedRequirement = BuildEnrichedRequirement(
+                requirement,
+                theme,
+                narrative,
+                constraints);
+            var requestAlternative = string.Equals(
+                GetOptionalString(message, "type", string.Empty),
+                "regenerate-narrative",
+                StringComparison.Ordinal);
+            var previousPlanId = requestAlternative ? _currentNarrativePlanId : null;
             _workflowCancellation = new CancellationTokenSource();
             var cancellationToken = _workflowCancellation.Token;
-            PostWorkflowStatus(1, "running", "正在重新调用AI生成叙事方案");
+            PostWorkflowStatus(
+                1,
+                "running",
+                requestAlternative
+                    ? "正在请求AI生成不同于上一版的备选叙事"
+                    : "正在调用AI生成叙事方案");
             using var plan = await _bridge.InvokeAsync(
                 "edit.plan_logical",
                 new
@@ -537,6 +568,7 @@ public partial class MainWindow : Window
                     requirement = enrichedRequirement,
                     target_duration_ms = targetDurationMs,
                     max_passage_duration_ms = 15000,
+                    previous_plan_id = previousPlanId,
                 },
                 cancellationToken);
             _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
@@ -1041,6 +1073,71 @@ public partial class MainWindow : Window
         return message.TryGetProperty(property, out var element)
             ? element.GetString() ?? fallback
             : fallback;
+    }
+
+    /// <summary>
+    /// 从前端消息读取经过长度与数量限制的可选创作约束数组。
+    /// </summary>
+    /// <param name="message">前端JSON消息。</param>
+    /// <param name="property">待读取的数组属性名称。</param>
+    /// <returns>最多12项、每项最多160字符的非空去重约束。</returns>
+    /// <exception cref="InvalidOperationException">属性存在但不是字符串数组时抛出。</exception>
+    private static IReadOnlyList<string> GetOptionalStringArray(
+        JsonElement message,
+        string property)
+    {
+        if (!message.TryGetProperty(property, out var element))
+        {
+            return [];
+        }
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            throw new InvalidOperationException($"{property}必须是字符串数组");
+        }
+
+        var values = new List<string>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                throw new InvalidOperationException($"{property}只能包含字符串");
+            }
+            var value = (item.GetString() ?? string.Empty).Trim();
+            if (value.Length == 0 || values.Contains(value, StringComparer.Ordinal))
+            {
+                continue;
+            }
+            if (value.Length > 160)
+            {
+                throw new InvalidOperationException("单项创作约束不能超过160个字符");
+            }
+            values.Add(value);
+            if (values.Count > 12)
+            {
+                throw new InvalidOperationException("创作约束不能超过12项");
+            }
+        }
+        return values;
+    }
+
+    /// <summary>
+    /// 把主题、叙事方式和用户确认约束合并为模型可理解的创作需求。
+    /// </summary>
+    /// <param name="requirement">用户输入的原始创作需求。</param>
+    /// <param name="theme">用户确认的成片主题。</param>
+    /// <param name="narrative">用户确认的叙事方式。</param>
+    /// <param name="constraints">用户确认采用的补充创作约束。</param>
+    /// <returns>供素材建议和叙事规划共同使用的完整需求文本。</returns>
+    private static string BuildEnrichedRequirement(
+        string requirement,
+        string theme,
+        string narrative,
+        IReadOnlyList<string> constraints)
+    {
+        var constraintText = constraints.Count > 0
+            ? $"；创作约束：{string.Join("、", constraints)}"
+            : string.Empty;
+        return $"主题：{theme}；叙事方式：{narrative}{constraintText}；用户需求：{requirement}";
     }
 
     /// <summary>
