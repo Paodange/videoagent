@@ -2171,6 +2171,159 @@ def project_get_material_analysis_status(
 
 
 @mcp.tool()
+def project_get_material_transcripts(project_id: str) -> dict:
+    """读取项目素材的自动识别原文和当前人工校正结果。
+
+    参数:
+        project_id: 待读取逐句转录的项目 ID。
+
+    返回:
+        包含素材相对路径、时长和逐句原文、校正文案及选用偏好的字典。
+
+    异常:
+        ValueError: 项目、素材索引或转录记录归属不可信时抛出。
+        OSError: 项目、素材或转录记录无法读取时抛出。
+    """
+    project = _authorized_project(project_id)
+    index = _read("materials", project_id)
+    materials = []
+    for material in index["materials"]:
+        if Path(material["path"]).suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        try:
+            transcript = _read("material_transcripts", material["id"])
+        except ValueError:
+            spans = []
+        else:
+            if (
+                transcript.get("id") != material["id"]
+                or transcript.get("material_id") != material["id"]
+                or transcript.get("project_id") != project["id"]
+            ):
+                raise ValueError(f"素材转录记录归属已被篡改: {material['id']}")
+            spans = transcript.get("spans", [])
+        corrections = _read_transcript_corrections(project_id, material["id"])
+        correction_by_index = {
+            item["span_index"]: item for item in corrections.get("items", [])
+        }
+        material_spans = []
+        for span_index, raw_span in enumerate(spans):
+            span = TranscriptSpan.model_validate(raw_span)
+            correction = correction_by_index.get(span_index)
+            valid_correction = correction if _correction_matches_span(correction, span) else None
+            corrected_text = (
+                valid_correction.get("corrected_text") if valid_correction else None
+            )
+            preference = (
+                valid_correction.get("selection_preference", "normal")
+                if valid_correction
+                else "normal"
+            )
+            material_spans.append(
+                {
+                    "span_index": span_index,
+                    "start_ms": span.start_ms,
+                    "end_ms": span.end_ms,
+                    "original_text": span.text,
+                    "text": corrected_text or span.text,
+                    "corrected_text": corrected_text,
+                    "selection_preference": preference,
+                    "manually_corrected": bool(corrected_text),
+                }
+            )
+        materials.append(
+            {
+                "material_id": material["id"],
+                "relative_path": material["relative_path"],
+                "duration_ms": material.get("duration_ms") or 0,
+                "spans": material_spans,
+            }
+        )
+    return {"project_id": project_id, "materials": materials, "updated_at": _now()}
+
+
+@mcp.tool()
+def project_update_transcript_span(
+    project_id: str,
+    material_id: str,
+    span_index: int,
+    corrected_text: str | None = None,
+    selection_preference: str = "normal",
+) -> dict:
+    """保存或恢复单句人工校正，并设置后续选段偏好。
+
+    参数:
+        project_id: 转录所属项目 ID。
+        material_id: 待修改素材 ID。
+        span_index: 自动识别跨度在素材内的零基索引。
+        corrected_text: 人工校正文案；为空表示恢复自动识别原文。
+        selection_preference: 选段偏好，支持 normal、preferred 和 excluded。
+
+    返回:
+        保存后的单句原文、当前文案、人工校正状态和选段偏好。
+
+    异常:
+        ValueError: 项目归属、句子索引、校正文案或选段偏好不合法时抛出。
+        OSError: 转录或校正记录无法读写时抛出。
+    """
+    _authorized_project(project_id)
+    if isinstance(span_index, bool) or not isinstance(span_index, int) or span_index < 0:
+        raise ValueError("span_index 必须是非负整数")
+    if selection_preference not in {"normal", "preferred", "excluded"}:
+        raise ValueError("selection_preference 必须是 normal、preferred 或 excluded")
+    normalized_text = corrected_text.strip() if isinstance(corrected_text, str) else None
+    if corrected_text is not None and not normalized_text:
+        normalized_text = None
+    if normalized_text is not None and len(normalized_text) > 500:
+        raise ValueError("单句校正文案不能超过500个字符")
+    index = _read("materials", project_id)
+    material = next(
+        (item for item in index["materials"] if item.get("id") == material_id),
+        None,
+    )
+    if material is None:
+        raise ValueError(f"素材不属于当前项目: {material_id}")
+    transcript = _read("material_transcripts", material_id)
+    if (
+        transcript.get("id") != material_id
+        or transcript.get("material_id") != material_id
+        or transcript.get("project_id") != project_id
+    ):
+        raise ValueError(f"素材转录记录归属已被篡改: {material_id}")
+    spans = [TranscriptSpan.model_validate(item) for item in transcript.get("spans", [])]
+    if span_index >= len(spans):
+        raise ValueError(f"逐句转录索引不存在: {span_index}")
+    span = spans[span_index]
+    record = _read_transcript_corrections(project_id, material_id)
+    items = [item for item in record.get("items", []) if item.get("span_index") != span_index]
+    if normalized_text is not None or selection_preference != "normal":
+        items.append(
+            {
+                "span_index": span_index,
+                "start_ms": span.start_ms,
+                "end_ms": span.end_ms,
+                "original_text": span.text,
+                "corrected_text": normalized_text,
+                "selection_preference": selection_preference,
+                "updated_at": _now(),
+            }
+        )
+    record.update(items=sorted(items, key=lambda item: item["span_index"]), updated_at=_now())
+    _write("transcript_corrections", record)
+    return {
+        "material_id": material_id,
+        "span_index": span_index,
+        "start_ms": span.start_ms,
+        "end_ms": span.end_ms,
+        "original_text": span.text,
+        "text": normalized_text or span.text,
+        "corrected_text": normalized_text,
+        "selection_preference": selection_preference,
+        "manually_corrected": bool(normalized_text),
+    }
+
+
+@mcp.tool()
 def project_learn_style(
     project_id: str, content_type: str, profile_id: str = "default"
 ) -> dict:
@@ -2740,6 +2893,94 @@ def _model_logical_plan(
     )
 
 
+def _read_transcript_corrections(project_id: str, material_id: str) -> dict:
+    """读取素材人工校正记录，不存在时返回可直接写入的空记录。
+
+    参数:
+        project_id: 校正记录所属项目 ID。
+        material_id: 校正记录所属素材 ID。
+
+    返回:
+        归属已校验的人工校正记录。
+
+    异常:
+        ValueError: 已有记录归属与请求不一致时抛出。
+    """
+    try:
+        record = _read("transcript_corrections", material_id)
+    except ValueError:
+        return {
+            "id": material_id,
+            "project_id": project_id,
+            "material_id": material_id,
+            "items": [],
+            "updated_at": _now(),
+        }
+    if (
+        record.get("id") != material_id
+        or record.get("project_id") != project_id
+        or record.get("material_id") != material_id
+    ):
+        raise ValueError(f"素材人工校正记录归属已被篡改: {material_id}")
+    return record
+
+
+def _correction_matches_span(correction: object, span: TranscriptSpan) -> bool:
+    """判断人工校正记录是否仍对应当前自动识别时间跨度。
+
+    参数:
+        correction: 可选的人工校正字典。
+        span: 当前自动识别跨度。
+
+    返回:
+        时间边界一致且结构合法时返回 True。
+    """
+    return bool(
+        isinstance(correction, dict)
+        and correction.get("start_ms") == span.start_ms
+        and correction.get("end_ms") == span.end_ms
+    )
+
+
+def _apply_transcript_corrections(
+    project_id: str, material_id: str, spans: list[TranscriptSpan]
+) -> list[TranscriptSpan]:
+    """把当前项目人工校正覆盖到可信自动转录，并移除禁止使用的句子。
+
+    参数:
+        project_id: 转录所属项目 ID。
+        material_id: 转录所属素材 ID。
+        spans: 已完成时间边界校验的自动识别跨度。
+
+    返回:
+        应用人工文案和禁止使用偏好后的可信转录跨度。
+
+    异常:
+        ValueError: 人工校正记录归属不可信时抛出。
+    """
+    record = _read_transcript_corrections(project_id, material_id)
+    correction_by_index = {
+        item["span_index"]: item
+        for item in record.get("items", [])
+        if isinstance(item, dict) and isinstance(item.get("span_index"), int)
+    }
+    result = []
+    for span_index, span in enumerate(spans):
+        correction = correction_by_index.get(span_index)
+        if not _correction_matches_span(correction, span):
+            result.append(span)
+            continue
+        if correction.get("selection_preference") == "excluded":
+            continue
+        corrected_text = correction.get("corrected_text")
+        result.append(
+            span.model_copy(update={"text": corrected_text})
+            if isinstance(corrected_text, str) and corrected_text.strip()
+            else span
+        )
+    return result
+
+
 def _trusted_transcript_spans(
     record: dict, duration_ms: object, material_id: str
 ) -> list[TranscriptSpan]:
@@ -3096,6 +3337,7 @@ def _load_logical_context(
             raise ValueError(f"素材转录记录归属已被篡改: {material_id}")
         duration_ms = material.get("duration_ms")
         spans = _trusted_transcript_spans(record, duration_ms, material_id)
+        spans = _apply_transcript_corrections(project_id, material_id, spans)
         sentences.extend(build_speech_sentences(material_id, spans))
     if not sentences:
         raise ValueError("当前项目没有可靠的逐句转录，无法创建逻辑口播剪辑")

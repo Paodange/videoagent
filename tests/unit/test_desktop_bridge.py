@@ -21,6 +21,8 @@ def _backend() -> SimpleNamespace:
         "project_analyze_materials",
         "project_get_analysis_report",
         "project_get_material_analysis_status",
+        "project_get_material_transcripts",
+        "project_update_transcript_span",
         "project_suggest_creation",
         "task_get_status",
         "task_cancel",
@@ -59,6 +61,8 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert "config.update" in health["methods"]
     assert "ai.complete_requirements" in health["methods"]
     assert "project.analysis_status" in health["methods"]
+    assert "project.transcripts" in health["methods"]
+    assert "project.update_transcript" in health["methods"]
     assert project == {
         "operation": "project_create",
         "name": "演示",

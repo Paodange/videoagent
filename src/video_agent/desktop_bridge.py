@@ -48,6 +48,8 @@ class DesktopBridge:
             "project.analyze": backend.project_analyze_materials,
             "project.analysis_report": backend.project_get_analysis_report,
             "project.analysis_status": backend.project_get_material_analysis_status,
+            "project.transcripts": backend.project_get_material_transcripts,
+            "project.update_transcript": backend.project_update_transcript_span,
             "project.suggest_creation": backend.project_suggest_creation,
             "task.status": backend.task_get_status,
             "task.cancel": backend.task_cancel,

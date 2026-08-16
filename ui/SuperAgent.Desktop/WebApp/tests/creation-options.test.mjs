@@ -13,12 +13,13 @@ test("converts custom duration seconds to milliseconds", () => {
   assert.equal(millisecondsToDurationInput(45000), "45");
 });
 
-test("advances the fixed primary action through scan analysis and planning", () => {
-  const base = { importing: false, generating: false, materialSelected: true, stage: 0, hasNarrativePlan: false, hasEdit: false, analysisReady: false, creationSettingsConfirmed: false };
+test("keeps one generation action while analysis is handled automatically", () => {
+  const base = { importing: false, generating: false, materialSelected: true, stage: 0, hasEdit: false };
   assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, materialSelected: false }), { action: "choose", label: "选择素材" });
-  assert.deepEqual(resolvePrimaryWorkflowAction(base), { action: "analyze", label: "分析素材" });
-  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, analysisReady: true }), { action: "suggest", label: "AI 完善创作需求" });
-  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, analysisReady: true, creationSettingsConfirmed: true }), { action: "plan", label: "生成叙事方案" });
+  assert.deepEqual(resolvePrimaryWorkflowAction(base), { action: "generate", label: "生成视频" });
+  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, generating: true }), { action: "cancel", label: "停止生成" });
+  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, hasEdit: true }), { action: "regenerate", label: "重新生成视频" });
+  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, stage: 4 }), { action: "import", label: "导入剪映" });
 });
 
 test("rejects duration outside the supported editing range", () => {

@@ -1,65 +1,61 @@
-# SuperAgent 固定主操作区设计验收
+# SuperAgent P0.4 对话式生成与素材工作区设计验收
 
-- source visual truth path: `C:\Project\SuperAgent\local-test\ui-layout-before.png`
-- implementation screenshot path: `C:\Project\SuperAgent\local-test\ui-layout-after.png`
-- secondary responsive screenshot: `C:\Project\SuperAgent\local-test\ui-layout-small.png`
-- viewport: 1365 × 768；补充验证 1024 × 700
-- source pixels: 1365 × 768
-- implementation pixels: 1365 × 768
-- CSS size: 1365 × 768
-- density normalization: 同一内置浏览器、同一 CSS 视口、同一设备密度，无需缩放
-- state: 新建创作空状态，未选择素材，未配置模型
+- source visual truth paths:
+  - `C:\Users\liudp\.codex\generated_images\019ff66e-09dc-7382-96c0-593ae16787de\exec-e2a59b4a-3321-48c1-8b48-d04179b081d2.png`
+  - `C:\Users\liudp\.codex\generated_images\019ff66e-09dc-7382-96c0-593ae16787de\exec-28113d34-d7a2-4781-80d0-3bdafea471fb.png`
+- implementation screenshot paths:
+  - `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-agent-page.png`
+  - `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-material-workspace.png`
+- combined full-view comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-comparison.png`
+- focused comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-focused-comparison.png`
+- viewport: 1440 × 1024 CSS px
+- source pixels: 1487 × 1058；比较时统一缩放为 1440 × 1024
+- implementation pixels: 1440 × 1024
+- density normalization: source 使用 Lanczos 缩放到同一 CSS 尺寸；实现截图 deviceScaleFactor 为 1
+- state: 参考图为生成中和已加载素材状态；浏览器实现截图为空状态。只比较两种状态共有的页面骨架、固定区域、层级和控件密度，业务状态与真实数据另外由自动测试覆盖。
 
 ## Findings
 
-- 已解决 [P1] 主操作按钮被页面内容推到首屏之外。
-  - 早期证据：源页面总高 1107px，按钮底部位于 1078px，768px 窗口内不可见。
-  - 修复：工作区改为固定窗口高度的三行网格；标题、独立内容滚动区和固定底部操作区各自占据明确轨道。
-  - 修复后证据：页面总高 768px，按钮操作区位于 686–768px，并在内容滚动 465px 后保持原位。
-- 已解决 [P2] 整个页面承担所有长内容滚动。
-  - 修复：`.workspace-scroll` 独立纵向滚动；素材列表和片段列表设置各自的最大高度与滚动边界。
-- 未发现新增 P0/P1/P2 视觉问题。
+- 未发现阻塞交付的 P0、P1 或 P2 视觉问题。
+- [P3] 空状态执行卡片比参考生成中卡片更短，消息区留白更大。这是当前状态差异，不影响生成后执行流扩展和底部主操作可见性。
+- [P3] 实现中的固定输入区比参考图略紧凑，并将主题、时长和叙事设置收进“创作设置”，属于减少页面杂乱的确认交互调整。
 
 ## Required fidelity surfaces
 
-- Fonts and typography: 保留 Microsoft YaHei UI / Segoe UI 字体栈、字号、字重和标题层级；未发生换行或截断回归。
-- Spacing and layout rhythm: 顶部间距从页面级 54px 调整为工作区 28px，并用 18px 标题下间距维持原有节奏；底部固定区高 82px。
-- Colors and visual tokens: 沿用现有蓝色主按钮、白色表面、边线与阴影变量；固定区只增加轻量顶部分隔和阴影。
-- Image quality and asset fidelity: 保留现有品牌图像和 Phosphor 图标，没有新增或替换图像资产。
-- Copy and content: 所有产品文案、按钮名称和状态提示保持不变。
+- Fonts and typography: 沿用 Microsoft YaHei UI、Segoe UI 和 PingFang SC 字体栈；标题、正文、状态和辅助文本层级与参考一致，没有关键文字截断。
+- Spacing and layout rhythm: 左侧导航、顶部标题、独立消息滚动区和固定底部输入区分层明确；素材工作区保持顶部页签、左右分栏和固定状态栏。主要间距、圆角和轻阴影与参考一致。
+- Colors and visual tokens: 使用既有 `--blue`、`--blue-weak`、白色表面、浅灰分隔线和绿色成功状态；没有引入不一致的新主题色。
+- Image quality and asset fidelity: 品牌继续使用真实 SuperAgent 标志，UI 图标全部使用既有 Phosphor 图标库；空状态没有伪造素材缩略图。真实素材由 WPF 授权虚拟域名播放。
+- Copy and content: “AI 视频创作 Agent”“打开工作区”“生成视频”“素材工作区”“转录文案”“成片与片段”等核心文案与确认设计一致；未出现排除未分析素材的旧提示。
 
 ## Full-view comparison evidence
 
-- 同尺寸前后截图已在同一次视觉比较中检查。
-- 修复前首屏只显示到结果区顶部，主操作按钮不可见。
-- 修复后首屏保留同样的信息层级，同时在窗口底部持续显示“开始生成”。
+- `p04-comparison.png` 把两张参考图和两张浏览器实现截图放在同一画布中比较。
+- AI 创作页保持参考图的对话优先结构、七阶段执行流和固定输入区；空状态仍完整呈现所有等待阶段。
+- 素材工作区保持参考图的顶部操作、三页签、素材列表/详情左右分栏和底部固定状态栏；空素材状态不会破坏版式。
 
 ## Focused region comparison evidence
 
-- 本次目标是整体滚动边界与底部 CTA 可见性，1365 × 768 全屏截图已经清晰覆盖目标区域，不需要额外局部放大。
-- 1024 × 700 补充截图确认按钮、左侧状态文字和固定区之间没有重叠。
+- `p04-focused-comparison.png` 放大比较了 AI 创作页固定输入区，以及素材工作区顶部标题、页签、搜索和筛选区域。
+- 主按钮、项目摘要、创作设置入口、页签选中线和顶部操作在 1440 × 1024 下均完整可见，没有重叠或裁切。
 
 ## Primary interactions tested
 
-- 点击“开始生成”能够触发“请先描述视频主题、风格和希望表达的内容”校验。
-- 中间内容滚动 465px 后，底部操作区位置保持不变。
-- 1365 × 768 与 1024 × 700 下按钮均完整可见。
-- 浏览器控制台错误：0。
+- “打开工作区”可以切换到独立素材工作区。
+- “返回 AI 创作”可以恢复对话页。
+- “创作设置”可以展开主题、任意目标秒数和叙事方式控件。
+- 素材、转录文案、成片与片段页签均可点击；空状态按当前数据正确展示。
+- 固定底部输入区和“生成视频”按钮在 1440 × 1024 视口持续可见。
+- 浏览器控制台 warning/error 为 0。
 
 ## Comparison history
 
-1. 初始 P1：按钮位于视口外；P2：页面级滚动承载全部内容。
-2. 修复：新增独立工作区滚动层、固定底部操作区、素材与片段内部滚动边界。
-3. 复验：页面高度等于视口高度，CTA 固定，较小桌面窗口无碰撞。
+1. 初次浏览器实现比较未发现需要修复的 P0/P1/P2 差异。
+2. 参考图包含业务数据、浏览器为空状态；因此没有把素材数量、缩略图或执行百分比差异误判为视觉缺陷。
+3. 真实数据链路由 Python 转录校正测试、前端构建和 WPF 构建分别验证。
+
+## Follow-up Polish
+
+- 真实桌面生成一次后，可补充同状态的“生成中”和“素材已加载”截图，用于更细的 P3 文本密度和进度条对齐复验。
 
 final result: passed
-
-## P0.2 follow-up（2026-08-16）
-
-- 同屏对比证据：`C:\Project\SuperAgent\local-test\p02-ui-comparison.png`（左侧既有参考，右侧 P0.2 实现）。
-- 工作流扩展为“扫描素材、分析素材、创作方案、预览、导入剪映”五阶段。
-- 固定主操作区按状态显示“选择素材、分析素材、AI 完善创作需求、生成叙事方案、查看叙事方案、重新生成、导入剪映”。
-- 逐素材分析明细限制为 146px 高并在内部滚动，主内容仍由 `.workspace-scroll` 独立滚动。
-- 1365×768：固定区范围 686–768px；内容区 `clientHeight=562`、`scrollHeight=855`。
-- 1024×700：固定区范围 618–700px；主按钮范围 631–685px，完整可见且不与状态区重叠。
-- 浏览器控制台 warning/error 为 0；前端生产构建通过。

@@ -112,6 +112,12 @@ public partial class MainWindow : Window
             case "open-material":
                 await ChooseMaterialFolderAsync();
                 break;
+            case "load-material-workspace":
+                await LoadMaterialWorkspaceAsync();
+                break;
+            case "update-transcript-span":
+                await UpdateTranscriptSpanAsync(message.RootElement);
+                break;
             case "start-generation":
                 await StartGenerationAsync(message.RootElement);
                 break;
@@ -234,9 +240,9 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 打开Windows文件夹选择器，授权目录后独立扫描素材并通知前端。
+    /// 打开Windows文件夹选择器，授权目录并通知前端等待统一生成。
     /// </summary>
-    /// <returns>文件夹选择取消，或授权与扫描完成时结束的任务。</returns>
+    /// <returns>文件夹选择取消，或目录授权完成时结束的任务。</returns>
     private async Task ChooseMaterialFolderAsync()
     {
         if (_workflowCancellation is not null)
@@ -264,6 +270,10 @@ public partial class MainWindow : Window
                 "config.authorize_workspace",
                 new { materials_dir = dialog.FolderName, output_dir = _mediaRoot });
             _materialsPath = dialog.FolderName;
+            Browser.CoreWebView2.SetVirtualHostNameToFolderMapping(
+                "materials.superagent.local",
+                dialog.FolderName,
+                CoreWebView2HostResourceAccessKind.Allow);
             _currentProjectId = null;
             _currentEditId = null;
             _currentNarrativePlanId = null;
@@ -273,11 +283,113 @@ public partial class MainWindow : Window
                 path = dialog.FolderName,
                 name = Path.GetFileName(dialog.FolderName),
             });
-            await ScanSelectedMaterialsAsync();
         }
         catch (Exception error)
         {
             PostWorkflowFailure($"素材目录授权失败：{error.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 加载当前项目逐素材状态和可人工校正的逐句转录。
+    /// </summary>
+    /// <returns>工作区数据或空状态发送给前端时结束的任务。</returns>
+    private async Task LoadMaterialWorkspaceAsync()
+    {
+        if (_bridge is null || _currentProjectId is null)
+        {
+            PostWebMessage(new
+            {
+                type = "material-workspace-loaded",
+                status = (object?)null,
+                transcripts = new { materials = Array.Empty<object>() },
+            });
+            return;
+        }
+        try
+        {
+            using var status = await _bridge.InvokeAsync(
+                "project.analysis_status",
+                new
+                {
+                    project_id = _currentProjectId,
+                    enable_transcription = true,
+                    enable_vision = false,
+                });
+            using var transcripts = await _bridge.InvokeAsync(
+                "project.transcripts",
+                new { project_id = _currentProjectId });
+            PostWebMessage(new
+            {
+                type = "material-workspace-loaded",
+                status = JsonSerializer.Deserialize<object>(status.RootElement.GetRawText()),
+                transcripts = JsonSerializer.Deserialize<object>(
+                    transcripts.RootElement.GetRawText()),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+    }
+
+    /// <summary>
+    /// 保存单句人工校正文案和选段偏好，并把最新句子返回前端。
+    /// </summary>
+    /// <param name="message">包含素材ID、句子索引、校正文案和选段偏好的前端消息。</param>
+    /// <returns>保存成功或失败消息发送给前端时结束的任务。</returns>
+    private async Task UpdateTranscriptSpanAsync(JsonElement message)
+    {
+        if (_bridge is null || _currentProjectId is null)
+        {
+            PostWorkflowFailure("当前项目尚未生成可靠素材分析");
+            return;
+        }
+        try
+        {
+            var materialId = GetRequiredString(
+                message,
+                "materialId",
+                "缺少待修改素材ID");
+            if (!message.TryGetProperty("spanIndex", out var spanIndexElement)
+                || spanIndexElement.ValueKind != JsonValueKind.Number
+                || !spanIndexElement.TryGetInt32(out var spanIndex)
+                || spanIndex < 0)
+            {
+                throw new InvalidOperationException("逐句转录索引不合法");
+            }
+            var correctedText = message.TryGetProperty("correctedText", out var textElement)
+                && textElement.ValueKind != JsonValueKind.Null
+                    ? textElement.GetString()
+                    : null;
+            var selectionPreference = GetOptionalString(
+                message,
+                "selectionPreference",
+                "normal");
+            using var updated = await _bridge.InvokeAsync(
+                "project.update_transcript",
+                new
+                {
+                    project_id = _currentProjectId,
+                    material_id = materialId,
+                    span_index = spanIndex,
+                    corrected_text = correctedText,
+                    selection_preference = selectionPreference,
+                });
+            PostWebMessage(new
+            {
+                type = "transcript-span-updated",
+                span = JsonSerializer.Deserialize<object>(updated.RootElement.GetRawText()),
+                message = "人工转录校正已保存",
+            });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new
+            {
+                type = "transcript-span-update-failed",
+                message = error.Message,
+            });
         }
     }
 
@@ -449,7 +561,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// 在已有可靠素材分析上生成创作建议，降级时继续生成待确认叙事方案。
+    /// 从素材扫描开始连续执行自动分析、叙事规划、剪辑创建和预览生成。
     /// </summary>
     /// <param name="message">包含自然语言需求、时长、主题和叙事方式的前端消息。</param>
     /// <returns>工作流完成或失败时结束的任务。</returns>
@@ -491,26 +603,16 @@ public partial class MainWindow : Window
 
         string theme;
         string narrative;
-        string enrichedRequirement;
+        IReadOnlyList<string> constraints;
         try
         {
             theme = GetOptionalString(message, "theme", "未指定");
             narrative = GetOptionalString(message, "narrative", "故事叙述");
-            var constraints = GetOptionalStringArray(message, "constraints");
-            enrichedRequirement = BuildEnrichedRequirement(
-                requirement,
-                theme,
-                narrative,
-                constraints);
+            constraints = GetOptionalStringArray(message, "constraints");
         }
         catch (Exception error)
         {
             PostWorkflowFailure(error.Message);
-            return;
-        }
-        if (_currentProjectId is null)
-        {
-            PostWorkflowFailure("请先完成素材扫描与分析");
             return;
         }
         _workflowCancellation = new CancellationTokenSource();
@@ -518,50 +620,34 @@ public partial class MainWindow : Window
 
         try
         {
-            var projectId = _currentProjectId;
-            using var analysisStatus = await _bridge.InvokeAsync(
-                "project.analysis_status",
-                new
-                {
-                    project_id = projectId,
-                    enable_transcription = true,
-                    enable_vision = false,
-                },
+            PostWorkflowStatus(0, "running", "正在理解创作需求", phase: "requirement");
+            var (report, analysisStatus) = await PrepareMaterialsForGenerationAsync(
                 cancellationToken);
-            var summary = analysisStatus.RootElement.GetProperty("summary");
-            if (summary.GetProperty("total").GetInt32() == 0
-                || summary.GetProperty("completed").GetInt32()
-                    != summary.GetProperty("total").GetInt32())
-            {
-                throw new InvalidOperationException("当前项目尚未完成可靠素材分析，请先点击分析素材");
-            }
-            using var report = await _bridge.InvokeAsync(
-                "project.analysis_report",
-                new { project_id = projectId },
-                cancellationToken);
+            var projectId = _currentProjectId
+                ?? throw new InvalidOperationException("后端未返回项目ID");
             try
             {
-                PostWorkflowStatus(2, "running", "正在根据真实素材文案生成创作建议");
+                PostWorkflowStatus(
+                    2,
+                    "running",
+                    "正在根据真实素材文案生成创作建议",
+                    phase: "narrative");
                 using var suggestion = await _bridge.InvokeAsync(
                     "project.suggest_creation",
                     new
                     {
                         project_id = projectId,
-                        requirement = enrichedRequirement,
+                        requirement,
                         theme,
                         target_duration_ms = targetDurationMs,
                         narrative,
                     },
                     cancellationToken);
-                PostWebMessage(new
-                {
-                    type = "creation-suggestions-ready",
-                    stage = 2,
-                    projectId,
-                    report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
-                    suggestion = JsonSerializer.Deserialize<object>(suggestion.RootElement.GetRawText()),
-                });
-                return;
+                var suggestionRoot = suggestion.RootElement;
+                theme = suggestionRoot.GetProperty("themes")[0].GetString() ?? theme;
+                narrative = suggestionRoot.GetProperty("narratives")[0].GetString()
+                    ?? narrative;
+                targetDurationMs = suggestionRoot.GetProperty("target_duration_ms").GetInt32();
             }
             catch (InvalidOperationException error)
             {
@@ -569,10 +655,19 @@ public partial class MainWindow : Window
                 {
                     type = "creation-suggestions-unavailable",
                     message = $"素材创作建议暂不可用，将沿用当前设置：{error.Message}",
-                    report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
+                    report = JsonSerializer.Deserialize<object>(report.GetRawText()),
                 });
             }
-            PostWorkflowStatus(2, "running", "正在保护完整句、去重并组织叙事");
+            var enrichedRequirement = BuildEnrichedRequirement(
+                requirement,
+                theme,
+                narrative,
+                constraints);
+            PostWorkflowStatus(
+                2,
+                "running",
+                "正在生成叙事方案",
+                phase: "narrative");
             using var plan = await _bridge.InvokeAsync(
                 "edit.plan_logical",
                 new
@@ -584,15 +679,49 @@ public partial class MainWindow : Window
                 },
                 cancellationToken);
             _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
+            PostWorkflowStatus(
+                2,
+                "running",
+                "正在选择完整句并去重",
+                phase: "selection");
+            using var edit = await _bridge.InvokeAsync(
+                "edit.create_from_plan",
+                new { plan_id = _currentNarrativePlanId },
+                cancellationToken);
+            _currentEditId = edit.RootElement.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException("剪辑创建未返回ID");
+            _preparedJianyingEditId = null;
+            _preparedJianyingPackage = null;
+            _preparedJianyingProjectName = null;
 
+            PostWorkflowStatus(
+                3,
+                "running",
+                "正在生成视频预览",
+                phase: "render");
+            using var render = await _bridge.InvokeAsync(
+                "edit.render_preview",
+                new { edit_id = _currentEditId },
+                cancellationToken);
+            var renderStatus = await WaitForTaskAsync(
+                render.RootElement.GetProperty("id").GetString()!,
+                3,
+                cancellationToken);
+            var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
+                ?? throw new InvalidOperationException("预览任务未返回输出文件");
+            var previewUrl = PrepareMediaUrl(previewPath, _currentEditId);
             PostWebMessage(new
             {
-                type = "narrative-plan-ready",
-                stage = 2,
+                type = "generation-completed",
+                stage = 3,
                 projectId,
                 planId = _currentNarrativePlanId,
-                report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
+                editId = _currentEditId,
+                previewUrl,
+                report = JsonSerializer.Deserialize<object>(report.GetRawText()),
+                status = JsonSerializer.Deserialize<object>(analysisStatus.GetRawText()),
                 plan = JsonSerializer.Deserialize<object>(plan.RootElement.GetRawText()),
+                edit = JsonSerializer.Deserialize<object>(edit.RootElement.GetRawText()),
             });
         }
         catch (OperationCanceledException)
@@ -609,6 +738,95 @@ public partial class MainWindow : Window
             _workflowCancellation.Dispose();
             _workflowCancellation = null;
         }
+    }
+
+    /// <summary>
+    /// 为统一生成流程扫描素材、复用内容缓存并自动分析所有未完成素材。
+    /// </summary>
+    /// <param name="cancellationToken">取消扫描、分析或状态查询的令牌。</param>
+    /// <returns>最新分析报告和逐素材状态的独立JSON元素。</returns>
+    /// <exception cref="InvalidOperationException">素材为空或分析未全部可靠完成时抛出。</exception>
+    private async Task<(JsonElement Report, JsonElement Status)>
+        PrepareMaterialsForGenerationAsync(CancellationToken cancellationToken)
+    {
+        if (_bridge is null)
+        {
+            throw new InvalidOperationException("视频处理服务尚未就绪");
+        }
+        var projectId = await EnsureCurrentProjectAsync(cancellationToken);
+        PostWorkflowStatus(0, "running", "正在扫描素材", phase: "scan");
+        using var scan = await _bridge.InvokeAsync(
+            "project.scan",
+            new { project_id = projectId },
+            cancellationToken);
+        await WaitForTaskAsync(
+            scan.RootElement.GetProperty("id").GetString()!,
+            0,
+            cancellationToken);
+        using var initialStatus = await _bridge.InvokeAsync(
+            "project.analysis_status",
+            new
+            {
+                project_id = projectId,
+                enable_transcription = true,
+                enable_vision = false,
+            },
+            cancellationToken);
+        var initialSummary = initialStatus.RootElement.GetProperty("summary");
+        var total = initialSummary.GetProperty("total").GetInt32();
+        if (total == 0)
+        {
+            throw new InvalidOperationException("素材目录中没有可用视频");
+        }
+        if (initialSummary.GetProperty("completed").GetInt32() != total)
+        {
+            PostWorkflowStatus(
+                1,
+                "running",
+                "正在自动分析新增素材，首次分析可能较慢",
+                phase: "analysis");
+            using var analyze = await _bridge.InvokeAsync(
+                "project.analyze",
+                new
+                {
+                    project_id = projectId,
+                    force = false,
+                    enable_transcription = true,
+                    enable_vision = false,
+                },
+                cancellationToken);
+            await WaitForTaskAsync(
+                analyze.RootElement.GetProperty("id").GetString()!,
+                1,
+                cancellationToken);
+        }
+        PostWorkflowStatus(
+            1,
+            "running",
+            "正在提取逐句文案与字幕",
+            phase: "transcript");
+        using var finalStatus = await _bridge.InvokeAsync(
+            "project.analysis_status",
+            new
+            {
+                project_id = projectId,
+                enable_transcription = true,
+                enable_vision = false,
+            },
+            cancellationToken);
+        var finalSummary = finalStatus.RootElement.GetProperty("summary");
+        if (finalSummary.GetProperty("completed").GetInt32() != total)
+        {
+            var failed = finalSummary.GetProperty("failed").GetInt32();
+            var partial = finalSummary.GetProperty("partial").GetInt32();
+            throw new InvalidOperationException(
+                $"仍有素材未可靠完成分析：失败 {failed} 个，部分完成 {partial} 个");
+        }
+        using var report = await _bridge.InvokeAsync(
+            "project.analysis_report",
+            new { project_id = projectId },
+            cancellationToken);
+        return (report.RootElement.Clone(), finalStatus.RootElement.Clone());
     }
 
     /// <summary>

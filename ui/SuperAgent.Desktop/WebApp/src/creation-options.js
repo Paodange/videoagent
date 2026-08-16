@@ -44,18 +44,15 @@ export function normalizeCreativeConstraints(values) {
 }
 
 /**
- * 根据独立扫描、分析和创作状态计算固定底部主操作。
- * @param {{importing: boolean, generating: boolean, materialSelected: boolean, stage: number, hasNarrativePlan: boolean, hasEdit: boolean, analysisReady: boolean, creationSettingsConfirmed: boolean}} state 当前桌面工作流状态。
+ * 根据统一生成与导入状态计算固定底部主操作。
+ * @param {{importing: boolean, generating: boolean, materialSelected: boolean, stage: number, hasEdit: boolean}} state 当前桌面工作流状态。
  * @returns {{action: string, label: string}} 主操作标识和用户可见标签。
  */
 export function resolvePrimaryWorkflowAction(state) {
   if (state.importing) return { action: "wait", label: "正在导入剪映" };
-  if (state.generating) return { action: "cancel", label: "取消当前任务" };
+  if (state.generating) return { action: "cancel", label: "停止生成" };
   if (!state.materialSelected) return { action: "choose", label: "选择素材" };
   if (state.stage === 4) return { action: "import", label: "导入剪映" };
-  if (state.hasNarrativePlan && !state.hasEdit) return { action: "review-plan", label: "查看叙事方案" };
-  if (state.hasEdit) return { action: "regenerate", label: "重新生成" };
-  if (!state.analysisReady) return { action: "analyze", label: "分析素材" };
-  if (state.creationSettingsConfirmed) return { action: "plan", label: "生成叙事方案" };
-  return { action: "suggest", label: "AI 完善创作需求" };
+  if (state.hasEdit) return { action: "regenerate", label: "重新生成视频" };
+  return { action: "generate", label: "生成视频" };
 }

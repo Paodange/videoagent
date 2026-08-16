@@ -818,6 +818,8 @@ def test_server_registers_minimum_tools() -> None:
         "project_analyze_materials",
         "project_get_analysis_report",
         "project_get_material_analysis_status",
+        "project_get_material_transcripts",
+        "project_update_transcript_span",
         "project_scan_materials",
         "project_suggest_creation",
         "material_search",
