@@ -14,4 +14,5 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Show high-level real-time execution progress in the conversation; do not expose private model reasoning or ask whether to exclude unanalyzed materials.
 - Keep the conversation composer and primary action fixed while the message area scrolls independently.
 - Put material status, transcript correction, preview, and clip editing in a separate `素材工作区` page.
+- Keep an independent material analysis action in `素材工作区`; it scans first, reports per-file progress, and refreshes transcripts without starting video generation.
 - Preserve the current SuperAgent blue-and-white visual language and use the confirmed generated mocks as the layout source of truth.

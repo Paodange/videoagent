@@ -474,20 +474,66 @@ public partial class MainWindow : Window
     /// <returns>分析完成、取消或失败消息发送完毕时结束的任务。</returns>
     private async Task AnalyzeMaterialsAsync()
     {
-        if (_bridge is null || _currentProjectId is null || _workflowCancellation is not null)
+        const string workflowContext = "material-workspace";
+        if (_bridge is null || _materialsPath is null || _workflowCancellation is not null)
         {
-            PostWorkflowFailure("请先选择并扫描素材目录");
+            PostWorkflowFailure("请先选择素材目录");
             return;
         }
         _workflowCancellation = new CancellationTokenSource();
         var cancellationToken = _workflowCancellation.Token;
         try
         {
+            var projectId = await EnsureCurrentProjectAsync(
+                cancellationToken,
+                workflowContext);
+            PostWorkflowStatus(
+                0,
+                "running",
+                "正在扫描素材目录并计算内容指纹",
+                phase: "scan",
+                context: workflowContext);
+            using var scan = await _bridge.InvokeAsync(
+                "project.scan",
+                new { project_id = projectId },
+                cancellationToken);
+            await WaitForTaskAsync(
+                scan.RootElement.GetProperty("id").GetString()!,
+                0,
+                cancellationToken,
+                workflowContext);
+            using var initialStatus = await _bridge.InvokeAsync(
+                "project.analysis_status",
+                new
+                {
+                    project_id = projectId,
+                    enable_transcription = true,
+                    enable_vision = false,
+                },
+                cancellationToken);
+            var total = initialStatus.RootElement
+                .GetProperty("summary")
+                .GetProperty("total")
+                .GetInt32();
+            if (total == 0)
+            {
+                throw new InvalidOperationException("素材目录中没有可分析的视频文件");
+            }
+
+            PostWorkflowStatus(
+                1,
+                "running",
+                "正在分析待处理素材并提取逐句文案",
+                progress: 0,
+                current: 0,
+                total: total,
+                phase: "analysis",
+                context: workflowContext);
             using var analyze = await _bridge.InvokeAsync(
                 "project.analyze",
                 new
                 {
-                    project_id = _currentProjectId,
+                    project_id = projectId,
                     force = false,
                     enable_transcription = true,
                     enable_vision = false,
@@ -496,16 +542,17 @@ public partial class MainWindow : Window
             await WaitForTaskAsync(
                 analyze.RootElement.GetProperty("id").GetString()!,
                 1,
-                cancellationToken);
+                cancellationToken,
+                workflowContext);
             using var report = await _bridge.InvokeAsync(
                 "project.analysis_report",
-                new { project_id = _currentProjectId },
+                new { project_id = projectId },
                 cancellationToken);
             using var status = await _bridge.InvokeAsync(
                 "project.analysis_status",
                 new
                 {
-                    project_id = _currentProjectId,
+                    project_id = projectId,
                     enable_transcription = true,
                     enable_vision = false,
                 },
@@ -514,10 +561,12 @@ public partial class MainWindow : Window
             {
                 type = "material-analysis-ready",
                 stage = 1,
-                projectId = _currentProjectId,
+                context = workflowContext,
+                projectId,
                 report = JsonSerializer.Deserialize<object>(report.RootElement.GetRawText()),
                 status = JsonSerializer.Deserialize<object>(status.RootElement.GetRawText()),
             });
+            await LoadMaterialWorkspaceAsync();
         }
         catch (OperationCanceledException)
         {
@@ -539,15 +588,22 @@ public partial class MainWindow : Window
     /// 查找当前素材目录已有项目，若不存在则创建新的授权项目。
     /// </summary>
     /// <param name="cancellationToken">取消项目查询或创建的令牌。</param>
+    /// <param name="workflowContext">可选的前端工作流上下文，用于区分独立素材分析与视频生成。</param>
     /// <returns>可用于后续扫描和分析的项目 ID。</returns>
     /// <exception cref="InvalidOperationException">桥接服务、素材目录或项目 ID 不可用时抛出。</exception>
-    private async Task<string> EnsureCurrentProjectAsync(CancellationToken cancellationToken)
+    private async Task<string> EnsureCurrentProjectAsync(
+        CancellationToken cancellationToken,
+        string? workflowContext = null)
     {
         if (_bridge is null || _materialsPath is null)
         {
             throw new InvalidOperationException("视频处理服务或素材目录尚未就绪");
         }
-        PostWorkflowStatus(0, "running", "正在创建项目并校验素材目录");
+        PostWorkflowStatus(
+            0,
+            "running",
+            "正在创建项目并校验素材目录",
+            context: workflowContext);
         using var existing = await _bridge.InvokeAsync(
             "project.find_by_materials",
             new { materials_dir = _materialsPath },
@@ -1190,12 +1246,14 @@ public partial class MainWindow : Window
     /// <param name="taskId">后端异步任务ID。</param>
     /// <param name="stage">当前界面步骤的零基索引。</param>
     /// <param name="cancellationToken">取消轮询的令牌。</param>
+    /// <param name="workflowContext">可选的前端工作流上下文。</param>
     /// <returns>最终任务记录的独立JSON元素。</returns>
     /// <exception cref="InvalidOperationException">任务失败、被取消或状态异常时抛出。</exception>
     private async Task<JsonElement> WaitForTaskAsync(
         string taskId,
         int stage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? workflowContext = null)
     {
         if (_bridge is null)
         {
@@ -1227,7 +1285,15 @@ public partial class MainWindow : Window
                 ? phaseElement.GetString()
                 : null;
             PostWorkflowStatus(
-                stage, status, message, taskId, progress, current, total, phase);
+                stage,
+                status,
+                message,
+                taskId,
+                progress,
+                current,
+                total,
+                phase,
+                workflowContext);
             if (status == "completed")
             {
                 return root.Clone();
@@ -1596,6 +1662,7 @@ public partial class MainWindow : Window
     /// <param name="current">可选的当前素材序号。</param>
     /// <param name="total">可选的素材总数。</param>
     /// <param name="phase">可选的后端处理阶段。</param>
+    /// <param name="context">可选的前端工作流上下文。</param>
     private void PostWorkflowStatus(
         int stage,
         string status,
@@ -1604,7 +1671,8 @@ public partial class MainWindow : Window
         int? progress = null,
         int? current = null,
         int? total = null,
-        string? phase = null)
+        string? phase = null,
+        string? context = null)
     {
         PostWebMessage(new
         {
@@ -1617,6 +1685,7 @@ public partial class MainWindow : Window
             current,
             total,
             phase,
+            context,
         });
     }
 

@@ -364,11 +364,20 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .material-workspace-header h1 { margin: 0 0 4px; font-size: 26px; }
 .material-workspace-header p { margin: 0; color: var(--muted); font-size: 13px; }
 .material-workspace-header > div:last-child { display: flex; gap: 10px; }
+.workspace-analyze-action { height: 38px; padding: 0 15px; border: 0; border-radius: 8px; color: #fff; background: var(--blue); display: inline-flex; align-items: center; gap: 7px; font-weight: 700; cursor: pointer; }
+.workspace-analyze-action.stopping { background: #b9424d; }
+.workspace-analyze-action:disabled { opacity: .45; cursor: not-allowed; }
 .material-workspace-top > .error-banner { margin: 0 30px 12px; }
 .selected-material-directory { margin: 0 30px 14px; padding: 11px 14px; border: 1px solid #b9e2cf; border-radius: 12px; color: #237a59; background: #f0faf5; display: flex; align-items: center; gap: 11px; }
 .selected-material-directory > span { min-width: 0; flex: 1; display: grid; gap: 2px; }
 .selected-material-directory strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
 .selected-material-directory small { color: #54806d; font-size: 12px; }
+.workspace-analysis-progress { margin: 0 30px 14px; padding: 12px 14px; border: 1px solid #cbd6ff; border-radius: 12px; background: #f4f7ff; display: grid; gap: 8px; }
+.workspace-analysis-progress > div:first-child { display: flex; align-items: center; justify-content: space-between; gap: 16px; color: #34446d; font-size: 12px; }
+.workspace-analysis-progress > div:first-child strong { font-size: 13px; }
+.workspace-progress-track { height: 7px; overflow: hidden; border-radius: 999px; background: #dfe6fb; }
+.workspace-progress-track span { height: 100%; border-radius: inherit; background: var(--blue); display: block; transition: width .25s ease; }
+.workspace-analysis-progress p { margin: 0; overflow: hidden; color: #66728f; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .workspace-tabs { padding: 0 30px; border-bottom: 1px solid var(--line); display: flex; gap: 28px; }
 .workspace-tabs button { position: relative; padding: 0 8px; border: 0; color: #697286; background: transparent; font-weight: 650; cursor: pointer; }
 .workspace-tabs button.active { color: var(--blue); }
