@@ -64,6 +64,10 @@ public partial class MainWindow : Window
             "media.superagent.local",
             _mediaRoot,
             CoreWebView2HostResourceAccessKind.Allow);
+        Browser.CoreWebView2.AddWebResourceRequestedFilter(
+            "https://materials.superagent.local/*",
+            CoreWebView2WebResourceContext.All);
+        Browser.CoreWebView2.WebResourceRequested += OnMaterialWebResourceRequested;
         Browser.CoreWebView2.WebMessageReceived += OnWebMessageReceived;
         Browser.Source = new Uri("https://app.superagent.local/index.html");
 
@@ -288,7 +292,7 @@ public partial class MainWindow : Window
             _currentProjectId = null;
             _currentEditId = null;
             _currentNarrativePlanId = null;
-            // 先回传已授权状态，避免媒体虚拟目录映射异常时让用户误以为选择无效。
+            // 素材通过带Range支持的请求处理器读取，避免虚拟目录映射加载大媒体过慢。
             PostWebMessage(new
             {
                 type = "materials-selected",
@@ -296,11 +300,7 @@ public partial class MainWindow : Window
                 name = Path.GetFileName(dialog.FolderName),
             });
             WriteDesktopLog("materials.authorized", "素材目录授权完成并已回传前端");
-            Browser.CoreWebView2.SetVirtualHostNameToFolderMapping(
-                "materials.superagent.local",
-                dialog.FolderName,
-                CoreWebView2HostResourceAccessKind.Allow);
-            WriteDesktopLog("materials.mapping.ready", "素材媒体虚拟目录映射完成");
+            WriteDesktopLog("materials.mapping.ready", "素材媒体Range请求处理器已就绪");
         }
         catch (Exception error)
         {
@@ -308,6 +308,82 @@ public partial class MainWindow : Window
             PostWorkflowFailure($"素材目录授权失败：{error.Message}");
         }
     }
+
+    /// <summary>
+    /// 响应WebView2的原素材读取请求，并支持播放器按字节范围加载和拖动。
+    /// </summary>
+    /// <param name="sender">发起资源请求的WebView2核心对象。</param>
+    /// <param name="e">包含素材地址、请求头和待写入响应的资源事件参数。</param>
+    private void OnMaterialWebResourceRequested(
+        object? sender,
+        CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        if (_materialsPath is null)
+        {
+            e.Response = Browser.CoreWebView2.Environment.CreateWebResourceResponse(
+                null,
+                404,
+                "Not Found",
+                "Content-Length: 0\r\n");
+            return;
+        }
+
+        try
+        {
+            string? rangeHeader = null;
+            try
+            {
+                rangeHeader = e.Request.Headers.GetHeader("Range");
+            }
+            catch (ArgumentException)
+            {
+                // WebView2在请求头不存在时会抛出参数异常，按完整文件请求处理。
+            }
+
+            var mediaRange = MaterialMediaRequest.Resolve(
+                _materialsPath,
+                e.Request.Uri,
+                rangeHeader);
+            var stream = new FileStream(
+                mediaRange.FilePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            stream.Seek(mediaRange.Offset, SeekOrigin.Begin);
+            e.Response = Browser.CoreWebView2.Environment.CreateWebResourceResponse(
+                stream,
+                mediaRange.StatusCode,
+                mediaRange.ReasonPhrase,
+                mediaRange.BuildHeaders(GetMediaContentType(mediaRange.FilePath)));
+        }
+        catch (Exception error) when (error is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            WriteDesktopLog("materials.media.failed", error.Message);
+            e.Response = Browser.CoreWebView2.Environment.CreateWebResourceResponse(
+                null,
+                416,
+                "Range Not Satisfiable",
+                "Content-Length: 0\r\n");
+        }
+    }
+
+    /// <summary>
+    /// 根据素材文件扩展名确定浏览器媒体响应类型。
+    /// </summary>
+    /// <param name="filePath">待预览素材的本地文件路径。</param>
+    /// <returns>可供HTML媒体元素识别的MIME类型。</returns>
+    private static string GetMediaContentType(string filePath) =>
+        Path.GetExtension(filePath).ToLowerInvariant() switch
+        {
+            ".mp4" => "video/mp4",
+            ".mov" => "video/quicktime",
+            ".m4v" => "video/x-m4v",
+            ".webm" => "video/webm",
+            ".mp3" => "audio/mpeg",
+            ".wav" => "audio/wav",
+            ".m4a" => "audio/mp4",
+            _ => "application/octet-stream",
+        };
 
     /// <summary>
     /// 加载当前项目逐素材状态和可人工校正的逐句转录。
