@@ -217,6 +217,37 @@ class OpenAICompatibleModelGateway:
         )
         return _validate_completed_requirements(result)
 
+    def parse_generation_requirement(
+        self,
+        requirement: str,
+        defaults: dict[str, Any],
+    ) -> dict:
+        """把用户的自然语言生成需求解析为可确认的结构化创作要求。
+
+        参数:
+            requirement: 用户输入的原始视频生成需求。
+            defaults: 界面快捷设置提供的主题、目标时长和叙事方式默认值。
+
+        返回:
+            严格校验后的需求、主题、时长、叙事、受众、重点、约束、排除项和假设。
+
+        异常:
+            ModelGatewayError: 模型调用失败或结果结构不符合协议时抛出。
+        """
+        result = self._request_json(
+            (
+                "你是视频创作Agent的需求解析器。优先理解用户自然语言中的明确要求，"
+                "没有明确提供的字段可参考defaults给出保守值，并把所有推断写入assumptions。"
+                "不得假设素材中存在用户没有提供的具体人物、场景或事实。仅返回JSON对象，"
+                "顶层必须恰好包含requirement、theme、target_duration_ms、narrative、audience、"
+                "key_points、constraints、exclusions、assumptions。后五个复数字段必须是简短"
+                "字符串数组，audience必须是简短字符串。"
+            ),
+            {"requirement": requirement, "defaults": defaults},
+            temperature=0.1,
+        )
+        return _validate_parsed_generation_requirement(result)
+
     def suggest_creation(
         self,
         requirement: str,
@@ -464,6 +495,44 @@ def _validate_completed_requirements(result: Any) -> dict:
         raise ModelGatewayError("constraints必须是最多12项的数组")
     for item in constraints:
         _validate_short_text(item, "constraint", maximum=160)
+    return result
+
+
+def _validate_parsed_generation_requirement(result: Any) -> dict:
+    """校验模型解析出的结构化视频生成需求。
+
+    参数:
+        result: 已解析的模型JSON对象。
+
+    返回:
+        字段集合、文本、时长和列表内容均可信的结构化需求。
+
+    异常:
+        ModelGatewayError: 字段、文本、时长或列表内容不符合协议时抛出。
+    """
+    expected = {
+        "requirement",
+        "theme",
+        "target_duration_ms",
+        "narrative",
+        "audience",
+        "key_points",
+        "constraints",
+        "exclusions",
+        "assumptions",
+    }
+    if not isinstance(result, dict) or set(result) != expected:
+        raise ModelGatewayError("需求解析结果顶层字段不符合协议")
+    for field in ("requirement", "theme", "narrative", "audience"):
+        maximum = 1000 if field == "requirement" else 120
+        _validate_short_text(result[field], field, maximum=maximum)
+    _validate_target_duration(result["target_duration_ms"])
+    for field in ("key_points", "constraints", "exclusions", "assumptions"):
+        values = result[field]
+        if not isinstance(values, list) or len(values) > 12:
+            raise ModelGatewayError(f"{field}必须是最多12项的数组")
+        for item in values:
+            _validate_short_text(item, field, maximum=160)
     return result
 
 

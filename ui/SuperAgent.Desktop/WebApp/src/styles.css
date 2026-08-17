@@ -238,6 +238,19 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .narrative-slots span { color: var(--blue); font-size: 11px; font-weight: 750; }
 .narrative-slots blockquote { margin: 6px 0; color: #263047; font-size: 14px; font-weight: 650; line-height: 1.55; }
 .narrative-slots p { margin: 0; color: var(--muted); font-size: 11px; }
+.requirement-confirmation { margin-top: 16px; padding: 18px; border: 1px solid #cdd9ff; border-radius: 13px; background: #f7f9ff; box-shadow: 0 8px 24px rgba(53,85,230,.07); }
+.requirement-confirmation header, .requirement-confirmation footer { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.requirement-confirmation header span { display: inline-flex; align-items: center; gap: 7px; color: var(--blue); font-size: 12px; font-weight: 800; }
+.requirement-confirmation header small { color: var(--muted); }
+.requirement-confirmation h3 { margin: 13px 0; color: #202941; font-size: 16px; line-height: 1.55; }
+.requirement-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.requirement-facts span { padding: 9px 10px; border: 1px solid #e0e6f6; border-radius: 8px; background: #fff; color: #27324a; font-size: 12px; overflow-wrap: anywhere; }
+.requirement-facts strong { display: block; margin-bottom: 4px; color: var(--muted); font-size: 10px; }
+.requirement-tags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 11px; }
+.requirement-tags span { padding: 5px 9px; border-radius: 999px; color: #3154c8; background: #e9efff; font-size: 11px; }
+.requirement-assumptions { display: flex; align-items: flex-start; gap: 7px; margin-top: 11px; padding: 9px 11px; border-radius: 8px; color: #745d24; background: #fff8e5; font-size: 11px; line-height: 1.5; }
+.requirement-assumptions svg { flex: 0 0 auto; margin-top: 1px; }
+.requirement-confirmation footer { justify-content: flex-end; margin-top: 15px; }
 .narrative-gaps { padding: 12px 14px; border-radius: 8px; color: #785d20; background: #fff8e5; display: grid; gap: 4px; font-size: 11px; }
 .dialog-actions { margin-top: 18px; display: flex; justify-content: flex-end; gap: 10px; }
 .dialog-actions .secondary-button { width: auto; min-width: 130px; margin: 0; padding: 0 15px; }

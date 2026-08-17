@@ -144,6 +144,9 @@ public partial class MainWindow : Window
             case "start-generation":
                 await StartGenerationAsync(message.RootElement);
                 break;
+            case "parse-generation-requirement":
+                await ParseGenerationRequirementAsync(message.RootElement);
+                break;
             case "analyze-materials":
                 await AnalyzeMaterialsAsync();
                 break;
@@ -1205,6 +1208,63 @@ public partial class MainWindow : Window
         catch (Exception error)
         {
             PostWebMessage(new { type = "requirements-completion-failed", message = error.Message });
+        }
+    }
+
+    /// <summary>
+    /// 调用已配置文本模型，把用户原始生成描述解析为待确认的结构化需求。
+    /// </summary>
+    /// <param name="message">包含原始需求和界面快捷设置默认值的前端消息。</param>
+    /// <returns>解析成功或失败消息发送完成时结束的任务。</returns>
+    private async Task ParseGenerationRequirementAsync(JsonElement message)
+    {
+        if (_bridge is null)
+        {
+            PostWebMessage(new
+            {
+                type = "generation-requirement-parse-failed",
+                message = "视频处理服务尚未就绪，请重新启动应用",
+            });
+            return;
+        }
+        try
+        {
+            var requirement = GetRequiredString(message, "requirement", "请先输入创作需求");
+            var theme = GetOptionalString(message, "theme", "未指定");
+            var narrative = GetOptionalString(message, "narrative", "故事叙述");
+            var targetDurationMs = message.GetProperty("targetDurationMs").GetInt32();
+            if (targetDurationMs <= 0)
+            {
+                throw new InvalidOperationException("目标时长必须大于零");
+            }
+            PostWorkflowStatus(
+                0,
+                "running",
+                "正在用AI理解你的创作需求",
+                phase: "requirement");
+            using var parsed = await _bridge.InvokeAsync(
+                "ai.parse_generation_requirement",
+                new
+                {
+                    requirement,
+                    theme,
+                    target_duration_ms = targetDurationMs,
+                    narrative,
+                });
+            PostWebMessage(new
+            {
+                type = "generation-requirement-parsed",
+                original = new { requirement, theme, targetDurationMs, narrative },
+                parsed = JsonSerializer.Deserialize<object>(parsed.RootElement.GetRawText()),
+            });
+        }
+        catch (Exception error)
+        {
+            PostWebMessage(new
+            {
+                type = "generation-requirement-parse-failed",
+                message = error.Message,
+            });
         }
     }
 

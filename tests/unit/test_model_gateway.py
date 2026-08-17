@@ -391,6 +391,71 @@ def test_gateway_completes_structured_requirements(model_server) -> None:
     assert _ModelHandler.received["temperature"] == 0.2
 
 
+def test_gateway_parses_generation_requirement(model_server) -> None:
+    """验证模型把自然语言生成需求解析为可确认的完整结构。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "requirement": "制作30秒招聘视频，先讲痛点再讲岗位价值",
+            "theme": "招聘",
+            "target_duration_ms": 30000,
+            "narrative": "痛点—价值",
+            "audience": "求职者",
+            "key_points": ["招聘痛点", "岗位价值"],
+            "constraints": ["保留完整句"],
+            "exclusions": ["不要无关内容"],
+            "assumptions": ["按通用口播处理"],
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.parse_generation_requirement(
+        "剪一个招聘视频",
+        {"theme": "招聘", "target_duration_ms": 20000, "narrative": "故事叙述"},
+    )
+
+    assert result["target_duration_ms"] == 30000
+    assert result["key_points"] == ["招聘痛点", "岗位价值"]
+    user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
+    assert user_content["requirement"] == "剪一个招聘视频"
+    assert _ModelHandler.received["temperature"] == 0.1
+
+
+@pytest.mark.parametrize(
+    "content,message",
+    [
+        ('{"requirement":"x"}', "顶层字段"),
+        (
+            '{"requirement":"x","theme":"t","target_duration_ms":30000,'
+            '"narrative":"n","audience":"a","key_points":[1],'
+            '"constraints":[],"exclusions":[],"assumptions":[]}',
+            "key_points",
+        ),
+    ],
+)
+def test_gateway_rejects_invalid_parsed_generation_requirement(
+    model_server, content: str, message: str
+) -> None:
+    """验证需求解析拒绝缺失字段和非法列表内容。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+        content: 假模型返回内容。
+        message: 期望错误文本。
+    """
+    _ModelHandler.response_content = content
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    with pytest.raises(ModelGatewayError, match=message):
+        gateway.parse_generation_requirement(
+            "需求",
+            {"theme": "主题", "target_duration_ms": 20000, "narrative": "叙事"},
+        )
+
+
 @pytest.mark.parametrize(
     "content,message",
     [

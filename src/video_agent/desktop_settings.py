@@ -210,6 +210,63 @@ def complete_desktop_requirements(
     }
 
 
+def parse_desktop_generation_requirement(
+    requirement: str,
+    theme: str,
+    target_duration_ms: int,
+    narrative: str,
+) -> dict[str, Any]:
+    """使用当前文本模型解析用户的视频生成需求。
+
+    参数:
+        requirement: 用户输入的自然语言生成需求。
+        theme: 创作设置提供的默认主题。
+        target_duration_ms: 创作设置提供的默认目标时长，单位毫秒。
+        narrative: 创作设置提供的默认叙事方式。
+
+    返回:
+        模型解析并通过严格校验的结构化需求及脱敏调用记录。
+
+    异常:
+        ValueError: 输入、时长或桌面模型配置不合法时抛出。
+        ModelGatewayError: 模型调用或结构化响应校验失败时抛出。
+    """
+    normalized = requirement.strip()
+    if not normalized:
+        raise ValueError("视频生成需求不能为空")
+    defaults = {
+        "theme": theme.strip() or "未指定",
+        "target_duration_ms": target_duration_ms,
+        "narrative": narrative.strip() or "故事叙述",
+    }
+    if target_duration_ms <= 0:
+        raise ValueError("目标时长必须大于零")
+    config = load_desktop_config() or _default_config()
+    if config.mode == "offline" or not config.model_base_url or not config.model:
+        raise ValueError("请先配置并保存可用的文本模型")
+    gateway = OpenAICompatibleModelGateway(
+        ModelGatewayConfig(
+            base_url=config.model_base_url,
+            model=config.model,
+            api_key=config.model_api_key,
+        )
+    )
+    started = monotonic()
+    try:
+        parsed = gateway.parse_generation_requirement(normalized, defaults)
+    except Exception as error:
+        _record_desktop_model_call(
+            "generation_requirement_parsing", "failed", config.model, started, error
+        )
+        raise
+    return {
+        **parsed,
+        "model_call": _record_desktop_model_call(
+            "generation_requirement_parsing", "succeeded", config.model, started
+        ),
+    }
+
+
 def _record_desktop_model_call(
     operation: str,
     status: str,

@@ -399,6 +399,27 @@ function NarrativePlanDialog({ plan, busy, onConfirm, onRegenerate, onClose }) {
 }
 
 /**
+ * 在对话中展示AI解析后的结构化生成需求，并等待用户确认采用。
+ * @param {{parsed: Record<string, unknown>, onConfirm: () => void, onEdit: () => void}} props 解析结果和确认、返回修改回调。
+ * @returns {JSX.Element} 非阻断式需求确认卡片。
+ */
+function RequirementConfirmationCard({ parsed, onConfirm, onEdit }) {
+  const chips = [
+    ...(parsed.key_points ?? []).map((item) => `重点：${item}`),
+    ...(parsed.constraints ?? []),
+    ...(parsed.exclusions ?? []).map((item) => `排除：${item}`),
+  ];
+  return <section className="requirement-confirmation" aria-label="AI解析的创作需求">
+    <header><span><Brain />AI 已理解需求</span><small>{parsed.model_call?.elapsed_ms != null ? `${parsed.model_call.elapsed_ms}ms` : "等待确认"}</small></header>
+    <h3>{parsed.requirement}</h3>
+    <div className="requirement-facts"><span><strong>主题</strong>{parsed.theme}</span><span><strong>时长</strong>{formatSeconds(parsed.target_duration_ms)}</span><span><strong>叙事</strong>{parsed.narrative}</span><span><strong>受众</strong>{parsed.audience}</span></div>
+    {chips.length > 0 && <div className="requirement-tags">{chips.map((item) => <span key={item}>{item}</span>)}</div>}
+    {parsed.assumptions?.length > 0 && <div className="requirement-assumptions"><WarningCircle />AI假设：{parsed.assumptions.join("；")}</div>}
+    <footer><button className="secondary-button" onClick={onEdit}>返回修改</button><button className="primary" onClick={onConfirm}><Check />确认并开始创作</button></footer>
+  </section>;
+}
+
+/**
  * 渲染SuperAgent单项目真实创作主界面。
  * @returns {JSX.Element} 视频创作桌面主界面。
  */
@@ -498,7 +519,8 @@ function AgentCreationPage(props) {
     edit, previewUrl, activePhase, workflowStartedAt, error, setError,
     completingRequirements, analysisReady, onNavigate, onChooseMaterials,
     onGenerate, onOptimize, library, activeProjectId, selectedMaterialIds,
-    onConfirmMaterials,
+    onConfirmMaterials, parsedRequirement, onConfirmParsedRequirement,
+    onDiscardParsedRequirement,
   } = props;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [requirementDraft, setRequirementDraft] = useState(null);
@@ -530,7 +552,7 @@ function AgentCreationPage(props) {
     <div className="conversation-scroll">
       {error && <div className="error-banner" role="alert"><WarningCircle size={20} /><span>{error}</span><button aria-label="关闭错误提示" onClick={() => setError("")}><X /></button></div>}
       {workflowStartedAt && <div className="user-message"><span>{prompt || `制作一个${duration}秒的${theme}主题视频`}</span><User size={22} /></div>}
-      <div className="agent-message"><span className="agent-avatar">SA</span><div className="agent-message-body"><div className="agent-name">SuperAgent <time>{workflowStartedAt ? new Date(workflowStartedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : ""}</time></div><p>{workflowStartedAt ? "好的，我会自动扫描并分析所有素材，完成叙事规划并生成视频，请稍候。" : "选择素材并描述你希望生成的视频。开始后，我会在这里实时汇报扫描、分析、叙事和生成进度。"}</p><AgentExecution activePhase={activePhase} generating={generating} completed={Boolean(edit) && !generating} progress={materialProgress} message={workflowMessage} startedAt={workflowStartedAt} onCancel={onGenerate} />{edit && !generating ? <div className="generation-result"><div><Check weight="bold" /><span><strong>视频预览已生成</strong><small>{getVideoClips(edit).length} 个完整句片段 · {getSubtitleClips(edit).length} 条字幕</small></span></div><button onClick={() => onNavigate("materials")}>查看并编辑<ArrowRight /></button>{previewUrl && <video src={previewUrl} controls preload="metadata" />}</div> : null}</div></div>
+      <div className="agent-message"><span className="agent-avatar">SA</span><div className="agent-message-body"><div className="agent-name">SuperAgent <time>{workflowStartedAt ? new Date(workflowStartedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : ""}</time></div><p>{workflowStartedAt ? parsedRequirement ? "我已经把你的描述整理成可执行要求，确认后再开始处理素材。" : "好的，我会先理解需求，再自动处理素材并生成视频。" : "选择素材并描述你希望生成的视频。开始后，我会在这里实时汇报扫描、分析、叙事和生成进度。"}</p><AgentExecution activePhase={activePhase} generating={generating} completed={Boolean(edit) && !generating} progress={materialProgress} message={workflowMessage} startedAt={workflowStartedAt} onCancel={onGenerate} />{parsedRequirement && !generating && !edit ? <RequirementConfirmationCard parsed={parsedRequirement} onConfirm={onConfirmParsedRequirement} onEdit={onDiscardParsedRequirement} /> : null}{edit && !generating ? <div className="generation-result"><div><Check weight="bold" /><span><strong>视频预览已生成</strong><small>{getVideoClips(edit).length} 个完整句片段 · {getSubtitleClips(edit).length} 条字幕</small></span></div><button onClick={() => onNavigate("materials")}>查看并编辑<ArrowRight /></button>{previewUrl && <video src={previewUrl} controls preload="metadata" />}</div> : null}</div></div>
     </div>
     <footer className="agent-composer"><div className="project-line"><span>当前项目 · {materials[0]?.name ?? "尚未选择素材"} · {analysisReady ? "分析已就绪" : materials.length ? "生成时自动分析" : "0 个素材目录"}</span><div className="project-line-actions"><button disabled={generating} onClick={generateRequirementDraft}><MagicWand />根据设置生成描述</button><button onClick={() => setSettingsOpen((value) => !value)}>{settingsOpen ? "收起创作设置" : "创作设置"}</button></div></div>{settingsOpen && <div className="composer-options"><ChoiceGroup label="主题" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} customPlaceholder="自定义主题" /><DurationChoiceGroup value={duration} onChange={setDuration} /><ChoiceGroup label="叙事" values={["故事叙述", "观点递进", "问题—解决", "痛点—价值", "案例证明", "前后对比", "清单讲解", "故事弧线"]} value={narrative} onChange={setNarrative} customPlaceholder="自定义叙事" /></div>}
       <textarea value={prompt} maxLength={1000} disabled={generating} placeholder="例如：用招聘素材剪一条20秒、有完整叙事的视频" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" />
@@ -618,6 +640,7 @@ export function App() {
   const [completingRequirements, setCompletingRequirements] = useState(false);
   const [requirementCompletion, setRequirementCompletion] = useState(null);
   const [creativeConstraints, setCreativeConstraints] = useState([]);
+  const [parsedRequirement, setParsedRequirement] = useState(null);
   const [creationSuggestion, setCreationSuggestion] = useState(null);
   const [creationSettingsConfirmed, setCreationSettingsConfirmed] = useState(false);
   const [materialProgress, setMaterialProgress] = useState({ progress: null, current: null, total: null, phase: null });
@@ -666,6 +689,10 @@ export function App() {
         setCompletingRequirements(false); setRequirementCompletion({ original: data.original, proposed: data.proposed, materialBasis: data.materialBasis }); setWorkflowMessage(`AI已基于 ${data.materialBasis?.sourceCandidateCount ?? 0} 个真实字幕候选补全需求`); setError("");
       } else if (data.type === "requirements-completion-failed") {
         setCompletingRequirements(false); setError(data.message);
+      } else if (data.type === "generation-requirement-parsed") {
+        setGenerating(false); setActivePhase("requirement"); setParsedRequirement(data.parsed); setWorkflowMessage("AI已解析创作需求，等待确认"); setError("");
+      } else if (data.type === "generation-requirement-parse-failed") {
+        setGenerating(false); setParsedRequirement(null); setError(data.message); setWorkflowMessage("需求解析失败");
       } else if (data.type === "creation-suggestions-ready") {
         setGenerating(false); setStage(2); setWorkflowMessage("AI已基于真实字幕生成创作建议，等待确认"); setReport(data.report); setCreationSuggestion(data.suggestion); setCreationSettingsConfirmed(false); if (data.report) setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.report.total} 个视频` })));
       } else if (data.type === "creation-suggestions-unavailable") {
@@ -712,9 +739,28 @@ export function App() {
     if (!prompt.trim()) { setError("请先描述视频主题、风格和希望表达的内容"); return; }
     let targetDurationMs;
     try { targetDurationMs = durationToMilliseconds(duration); } catch (durationError) { setError(durationError.message); return; }
-    setGenerating(true); setError(""); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setActivePhase("requirement"); setWorkflowStartedAt(Date.now()); setMaterialProgress({ progress: null, current: null, total: null, phase: null });
-    setWorkflowMessage("正在理解创作需求");
-    postHostMessage("start-generation", { requirement: prompt.trim(), theme, narrative, targetDurationMs, constraints: creativeConstraints, selectedMaterialIds });
+    if (!modelSettings.model_ready) { setError("请先配置可用的文本模型，SuperAgent需要先解析并确认创作需求"); return; }
+    setGenerating(true); setError(""); setParsedRequirement(null); setEdit(null); setNarrativePlan(null); setPreviewUrl(""); setActivePhase("requirement"); setWorkflowStartedAt(Date.now()); setMaterialProgress({ progress: null, current: null, total: null, phase: null });
+    setWorkflowMessage("正在用AI理解创作需求");
+    postHostMessage("parse-generation-requirement", { requirement: prompt.trim(), theme, narrative, targetDurationMs });
+  };
+
+  /** 采用对话中的AI需求解析结果并启动素材与视频生成流程。 */
+  const handleConfirmParsedRequirement = () => {
+    if (!parsedRequirement || generating) return;
+    const mergedConstraints = normalizeCreativeConstraints([
+      ...(parsedRequirement.constraints ?? []),
+      ...(parsedRequirement.key_points ?? []).map((item) => `重点表达：${item}`),
+      ...(parsedRequirement.exclusions ?? []).map((item) => `不要包含：${item}`),
+      parsedRequirement.audience ? `目标受众：${parsedRequirement.audience}` : "",
+    ]);
+    setPrompt(parsedRequirement.requirement); setTheme(parsedRequirement.theme); setDuration(millisecondsToDurationInput(parsedRequirement.target_duration_ms)); setNarrative(parsedRequirement.narrative); setCreativeConstraints(mergedConstraints); setGenerating(true); setWorkflowMessage("需求已确认，正在准备素材");
+    postHostMessage("start-generation", { requirement: parsedRequirement.requirement, theme: parsedRequirement.theme, narrative: parsedRequirement.narrative, targetDurationMs: parsedRequirement.target_duration_ms, constraints: mergedConstraints, selectedMaterialIds });
+  };
+
+  /** 放弃当前AI解析结果并返回输入框继续修改。 */
+  const handleDiscardParsedRequirement = () => {
+    setParsedRequirement(null); setWorkflowStartedAt(null); setActivePhase(null); setWorkflowMessage("");
   };
 
   /** 通过剪映10.7 UI自动化导入当前已确认的可编辑成片。 */
@@ -875,5 +921,5 @@ export function App() {
    */
   const handleNavigate = (target) => { setActiveNav(target); if (target === "settings") postHostMessage("load-model-settings"); if (target === "materials") postHostMessage("load-material-workspace"); };
 
-  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace workspace-new">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : activeNav === "materials" ? <MaterialWorkspacePage library={materialLibrary} activeProjectId={activeProjectId} analysisStatus={analysisStatus} materials={materials} transcripts={transcripts} transcriptBusy={transcriptBusy} transcriptMessage={transcriptMessage} edit={edit} previewUrl={previewUrl} generating={generating} analyzingMaterials={analyzingMaterials} materialProgress={materialProgress} workflowMessage={workflowMessage} importing={importing} jianyingProjectName={jianyingProjectName} error={error} onDismissError={() => setError("")} onJianyingProjectNameChange={setJianyingProjectName} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onActivateFolder={handleActivateFolder} onRelinkFolder={handleRelinkFolder} onAnalyzeMaterials={handleAnalyzeMaterials} onRevise={handleRevise} onUpdateTranscript={handleUpdateTranscript} onImportJianying={handleImportJianying} /> : <AgentCreationPage modelSettings={modelSettings} prompt={prompt} setPrompt={setPrompt} theme={theme} setTheme={setTheme} duration={duration} setDuration={setDuration} narrative={narrative} setNarrative={setNarrative} creativeConstraints={creativeConstraints} setCreativeConstraints={setCreativeConstraints} materials={materials} materialSummary={materialSummary} workflowMessage={workflowMessage} materialProgress={materialProgress} generating={generating} edit={edit} previewUrl={previewUrl} activePhase={activePhase} workflowStartedAt={workflowStartedAt} error={error} setError={setError} completingRequirements={completingRequirements} analysisReady={analysisReady} library={materialLibrary} activeProjectId={activeProjectId} selectedMaterialIds={selectedMaterialIds} onConfirmMaterials={handleConfirmMaterials} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onGenerate={handleGenerate} onOptimize={handleOptimize} />}</main>{requirementCompletion && <RequirementCompletionDialog {...requirementCompletion} onApply={applyRequirementCompletion} onClose={() => setRequirementCompletion(null)} />}</div>;
+  return <div className="app-shell"><Sidebar active={activeNav} onNavigate={handleNavigate} /><main className="workspace workspace-new">{activeNav === "settings" ? <SettingsPage settings={modelSettings} apiKey={modelApiKey} busy={settingsBusy} message={settingsMessage} error={settingsError} onChange={handleModelSettingChange} onApiKeyChange={setModelApiKey} onProviderChange={handleProviderChange} onTest={handleTestModel} onSave={handleSaveModel} onBack={() => handleNavigate("create")} /> : activeNav === "materials" ? <MaterialWorkspacePage library={materialLibrary} activeProjectId={activeProjectId} analysisStatus={analysisStatus} materials={materials} transcripts={transcripts} transcriptBusy={transcriptBusy} transcriptMessage={transcriptMessage} edit={edit} previewUrl={previewUrl} generating={generating} analyzingMaterials={analyzingMaterials} materialProgress={materialProgress} workflowMessage={workflowMessage} importing={importing} jianyingProjectName={jianyingProjectName} error={error} onDismissError={() => setError("")} onJianyingProjectNameChange={setJianyingProjectName} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onActivateFolder={handleActivateFolder} onRelinkFolder={handleRelinkFolder} onAnalyzeMaterials={handleAnalyzeMaterials} onRevise={handleRevise} onUpdateTranscript={handleUpdateTranscript} onImportJianying={handleImportJianying} /> : <AgentCreationPage modelSettings={modelSettings} prompt={prompt} setPrompt={setPrompt} theme={theme} setTheme={setTheme} duration={duration} setDuration={setDuration} narrative={narrative} setNarrative={setNarrative} creativeConstraints={creativeConstraints} setCreativeConstraints={setCreativeConstraints} materials={materials} materialSummary={materialSummary} workflowMessage={workflowMessage} materialProgress={materialProgress} generating={generating} edit={edit} previewUrl={previewUrl} activePhase={activePhase} workflowStartedAt={workflowStartedAt} error={error} setError={setError} completingRequirements={completingRequirements} analysisReady={analysisReady} library={materialLibrary} activeProjectId={activeProjectId} selectedMaterialIds={selectedMaterialIds} onConfirmMaterials={handleConfirmMaterials} onNavigate={handleNavigate} onChooseMaterials={handleChooseMaterials} onGenerate={handleGenerate} onOptimize={handleOptimize} parsedRequirement={parsedRequirement} onConfirmParsedRequirement={handleConfirmParsedRequirement} onDiscardParsedRequirement={handleDiscardParsedRequirement} />}</main>{requirementCompletion && <RequirementCompletionDialog {...requirementCompletion} onApply={applyRequirementCompletion} onClose={() => setRequirementCompletion(null)} />}</div>;
 }

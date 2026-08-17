@@ -61,6 +61,7 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert "project.find_by_materials" in health["methods"]
     assert "config.update" in health["methods"]
     assert "ai.complete_requirements" in health["methods"]
+    assert "ai.parse_generation_requirement" in health["methods"]
     assert "project.analysis_status" in health["methods"]
     assert "project.transcripts" in health["methods"]
     assert "project.update_transcript" in health["methods"]
@@ -153,6 +154,33 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         )
         return {"requirement": "已补全"}
 
+    def parse_requirement(
+        requirement: str, theme: str, target_duration_ms: int, narrative: str
+    ) -> dict:
+        """记录模拟的AI生成需求解析请求。
+
+        参数:
+            requirement: 用户原始生成需求。
+            theme: 默认主题。
+            target_duration_ms: 默认目标时长。
+            narrative: 默认叙事方式。
+
+        返回:
+            模拟的结构化需求解析结果。
+        """
+        calls.append(
+            (
+                "parse",
+                {
+                    "requirement": requirement,
+                    "theme": theme,
+                    "target_duration_ms": target_duration_ms,
+                    "narrative": narrative,
+                },
+            )
+        )
+        return {"requirement": "已解析"}
+
     monkeypatch.setattr(
         "video_agent.desktop_bridge.get_desktop_model_settings",
         get_settings,
@@ -172,6 +200,10 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
     monkeypatch.setattr(
         "video_agent.desktop_bridge.complete_desktop_requirements",
         complete_requirements,
+    )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.parse_desktop_generation_requirement",
+        parse_requirement,
     )
     bridge = DesktopBridge(_backend())
 
@@ -195,6 +227,15 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
             "narrative": "故事叙述",
         },
     ) == {"requirement": "已补全"}
+    assert bridge.dispatch(
+        "ai.parse_generation_requirement",
+        {
+            "requirement": "招聘视频",
+            "theme": "招聘",
+            "target_duration_ms": 30000,
+            "narrative": "痛点—价值",
+        },
+    ) == {"requirement": "已解析"}
     assert calls == [
         ("update", {"mode": "cloud_model"}),
         ("test", {"mode": "cloud_model"}),
@@ -209,6 +250,15 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
                 "theme": "招聘",
                 "target_duration_ms": 20000,
                 "narrative": "故事叙述",
+            },
+        ),
+        (
+            "parse",
+            {
+                "requirement": "招聘视频",
+                "theme": "招聘",
+                "target_duration_ms": 30000,
+                "narrative": "痛点—价值",
             },
         ),
     ]

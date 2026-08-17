@@ -15,6 +15,7 @@ from video_agent.desktop_settings import (
     authorize_desktop_workspace,
     complete_desktop_requirements,
     get_desktop_model_settings,
+    parse_desktop_generation_requirement,
     test_desktop_model_settings,
     update_desktop_model_settings,
 )
@@ -73,6 +74,7 @@ class DesktopBridge:
                     "config.test_model",
                     "config.update",
                     "ai.complete_requirements",
+                    "ai.parse_generation_requirement",
                     "material_library.list",
                     "material_library.activate",
                     "material_library.relink",
@@ -134,6 +136,22 @@ class DesktopBridge:
             ):
                 raise ValueError("target_duration_ms 必须是整数")
             return complete_desktop_requirements(
+                requirement, theme, target_duration_ms, narrative
+            )
+        if method == "ai.parse_generation_requirement":
+            requirement = params.get("requirement")
+            theme = params.get("theme")
+            narrative = params.get("narrative")
+            target_duration_ms = params.get("target_duration_ms")
+            if not all(
+                isinstance(item, str) for item in (requirement, theme, narrative)
+            ):
+                raise ValueError("requirement、theme 和 narrative 必须是字符串")
+            if isinstance(target_duration_ms, bool) or not isinstance(
+                target_duration_ms, int
+            ):
+                raise ValueError("target_duration_ms 必须是整数")
+            return parse_desktop_generation_requirement(
                 requirement, theme, target_duration_ms, narrative
             )
         if method == "project.find_by_materials":

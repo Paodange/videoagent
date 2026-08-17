@@ -7,6 +7,7 @@ from video_agent.desktop_settings import (
     authorize_desktop_workspace,
     complete_desktop_requirements,
     get_desktop_model_settings,
+    parse_desktop_generation_requirement,
     test_desktop_model_settings as check_desktop_model_settings,
     update_desktop_model_settings,
 )
@@ -266,6 +267,71 @@ def test_complete_requirements_uses_saved_model_configuration(
         == result["model_call"]
     )
     assert captured["values"] == ("招聘视频", "招聘", 20000, "故事叙述")
+    assert captured["config"].api_key == "saved-key"
+
+
+def test_parse_generation_requirement_uses_saved_model_configuration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证生成需求解析使用已保存模型并记录脱敏调用。
+
+    参数:
+        tmp_path: pytest提供的临时目录。
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+    update_desktop_model_settings(
+        {
+            "mode": "cloud_model",
+            "provider": "custom",
+            "base_url": "https://saved.example/v1",
+            "model": "saved-model",
+            "api_key": "saved-key",
+            "whisper_model": "small",
+            "require_ai_narrative": True,
+        }
+    )
+    captured = {}
+
+    def fake_parse(gateway, requirement, defaults) -> dict:
+        """记录需求解析使用的模型、原始需求和快捷设置。
+
+        参数:
+            gateway: 待调用的模型网关。
+            requirement: 用户原始生成需求。
+            defaults: 界面提供的结构化默认值。
+
+        返回:
+            固定结构化解析结果。
+        """
+        captured.update(config=gateway._config, requirement=requirement, defaults=defaults)
+        return {
+            "requirement": requirement,
+            "theme": "招聘",
+            "target_duration_ms": 30000,
+            "narrative": "痛点—价值",
+            "audience": "求职者",
+            "key_points": ["岗位价值"],
+            "constraints": ["完整句优先"],
+            "exclusions": [],
+            "assumptions": [],
+        }
+
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.OpenAICompatibleModelGateway.parse_generation_requirement",
+        fake_parse,
+    )
+
+    result = parse_desktop_generation_requirement(
+        "剪一个招聘视频", "招聘", 20000, "故事叙述"
+    )
+
+    assert result["narrative"] == "痛点—价值"
+    assert result["model_call"]["operation"] == "generation_requirement_parsing"
+    assert captured["defaults"]["target_duration_ms"] == 20000
     assert captured["config"].api_key == "saved-key"
 
 
