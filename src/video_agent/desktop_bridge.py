@@ -73,6 +73,9 @@ class DesktopBridge:
                     "config.test_model",
                     "config.update",
                     "ai.complete_requirements",
+                    "material_library.list",
+                    "material_library.activate",
+                    "material_library.relink",
                     "project.find_by_materials",
                     "jianying.import.start",
                     "jianying.import.status",
@@ -138,6 +141,27 @@ class DesktopBridge:
             if not isinstance(materials_dir, str) or not materials_dir.strip():
                 raise ValueError("materials_dir 不能为空")
             return {"project": self._find_project_by_materials(Path(materials_dir))}
+        if method == "material_library.list":
+            if params:
+                raise ValueError("material_library.list 不接受业务参数")
+            return self._list_material_library()
+        if method == "material_library.activate":
+            project_id = params.get("project_id")
+            if not isinstance(project_id, str) or not project_id.strip():
+                raise ValueError("project_id 不能为空")
+            return {"project": self._backend._authorized_project(project_id)}
+        if method == "material_library.relink":
+            project_id = params.get("project_id")
+            materials_dir = params.get("materials_dir")
+            output_dir = params.get("output_dir")
+            if not all(
+                isinstance(item, str) and item.strip()
+                for item in (project_id, materials_dir, output_dir)
+            ):
+                raise ValueError("project_id、materials_dir 和 output_dir 不能为空")
+            return self._relink_material_folder(
+                project_id, Path(materials_dir), Path(output_dir)
+            )
         if method == "jianying.import.start":
             return self._start_jianying_import(params)
         if method == "jianying.import.status":
@@ -272,6 +296,157 @@ class DesktopBridge:
                 # 同一素材的旧项目可能绑定了已撤销输出目录，跳过后创建当前授权项目。
                 continue
         return None
+
+    def _list_material_library(self) -> dict:
+        """汇总所有历史素材目录、视频分析状态和本地文件可用性。
+
+        返回:
+            按最近更新时间倒序排列的素材目录及其视频记录。
+
+        异常:
+            OSError: 持久化记录或本地文件状态无法读取时抛出。
+        """
+        projects = sorted(
+            self._backend._list_records("projects"),
+            key=lambda item: item.get("updated_at", item.get("created_at", "")),
+            reverse=True,
+        )
+        material_indexes = {
+            item.get("id"): item for item in self._backend._list_records("materials")
+        }
+        seen_paths: set[str] = set()
+        folders: list[dict[str, Any]] = []
+        for project in projects:
+            project_id = project.get("id")
+            raw_path = project.get("materials_dir")
+            if not isinstance(project_id, str) or not isinstance(raw_path, str):
+                continue
+            path = Path(raw_path)
+            path_key = str(path.resolve(strict=False)).casefold()
+            if path_key in seen_paths:
+                continue
+            seen_paths.add(path_key)
+            folder_available = path.is_dir()
+            status_by_id: dict[str, dict] = {}
+            if folder_available:
+                try:
+                    status = self._backend.project_get_material_analysis_status(
+                        project_id, enable_transcription=True, enable_vision=False
+                    )
+                    status_by_id = {
+                        item["material_id"]: item for item in status.get("materials", [])
+                    }
+                except (OSError, ValueError):
+                    # 素材库仍应展示授权失效或索引损坏的历史记录，具体项目操作时再报错。
+                    status_by_id = {}
+            videos = []
+            for material in material_indexes.get(project_id, {}).get("materials", []):
+                source = Path(material.get("path", ""))
+                exists = folder_available and source.is_file()
+                changed = exists and (
+                    material.get("mtime_ns") is not None
+                    and source.stat().st_mtime_ns != material.get("mtime_ns")
+                )
+                analysis = status_by_id.get(material.get("id"), {})
+                availability = "missing" if not exists else "changed" if changed else "available"
+                videos.append(
+                    {
+                        **analysis,
+                        "material_id": material.get("id"),
+                        "relative_path": material.get("relative_path", source.name),
+                        "duration_ms": material.get("duration_ms") or 0,
+                        "content_sha256": material.get("content_sha256"),
+                        "availability": availability,
+                        "status": analysis.get("status", "missing" if not exists else "needs_analysis"),
+                    }
+                )
+            folders.append(
+                {
+                    "project_id": project_id,
+                    "name": path.name or str(path),
+                    "path": str(path),
+                    "availability": "available" if folder_available else "missing",
+                    "updated_at": project.get("updated_at", project.get("created_at")),
+                    "videos": videos,
+                    "summary": {
+                        "total": len(videos),
+                        "available": sum(item["availability"] == "available" for item in videos),
+                        "changed": sum(item["availability"] == "changed" for item in videos),
+                        "missing": sum(item["availability"] == "missing" for item in videos),
+                        "analyzed": sum(item.get("status") == "completed" for item in videos),
+                    },
+                }
+            )
+        return {
+            "folders": folders,
+            "summary": {
+                "folders": len(folders),
+                "videos": sum(len(folder["videos"]) for folder in folders),
+                "missing": sum(folder["summary"]["missing"] for folder in folders),
+            },
+        }
+
+    def _relink_material_folder(
+        self, project_id: str, materials_dir: Path, output_dir: Path
+    ) -> dict:
+        """把丢失素材目录重新绑定到用户确认的新目录并保留原分析记录。
+
+        参数:
+            project_id: 待重新绑定的历史项目ID。
+            materials_dir: 用户重新定位后的现有素材目录。
+            output_dir: 桌面应用持续使用的输出目录。
+
+        返回:
+            更新后的项目记录。
+
+        异常:
+            ValueError: 项目不存在、目录无效或授权记录不可信时抛出。
+            OSError: 目录或持久化记录无法读取写入时抛出。
+        """
+        if not materials_dir.is_dir():
+            raise ValueError(f"重新定位的素材目录不存在: {materials_dir}")
+        authorize_desktop_workspace(str(materials_dir), str(output_dir))
+        project = next(
+            (
+                item
+                for item in self._backend._list_records("projects")
+                if item.get("id") == project_id
+            ),
+            None,
+        )
+        if project is None:
+            raise ValueError(f"项目记录不存在: {project_id}")
+        target = materials_dir.resolve()
+        output = output_dir.resolve()
+        project.update(materials_dir=str(target), output_dir=str(output))
+        self._backend._write("projects", project)
+        self._backend._write(
+            "project_authorizations",
+            {
+                "id": project_id,
+                "materials_dir": str(target),
+                "output_dir": str(output),
+                "finished_videos_dir": project.get("finished_videos_dir"),
+                "allow_remote_visual_analysis": project.get(
+                    "allow_remote_visual_analysis", False
+                ),
+            },
+        )
+        try:
+            index = next(
+                item
+                for item in self._backend._list_records("materials")
+                if item.get("id") == project_id
+            )
+        except StopIteration:
+            index = None
+        if index is not None:
+            for material in index.get("materials", []):
+                relative_path = material.get("relative_path")
+                if isinstance(relative_path, str):
+                    material["path"] = str(target / Path(relative_path))
+            self._backend._write("materials", index)
+        return self._backend._authorized_project(project_id)
 
     def handle_request(self, request: object) -> dict:
         """校验并处理一条桌面JSON请求，统一封装成功或失败响应。

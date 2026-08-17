@@ -41,6 +41,7 @@ def _backend() -> SimpleNamespace:
     }
     values["_safe_error_message"] = lambda error: str(error)
     values["_list_records"] = lambda kind: []
+    values["_write"] = lambda kind, record: record
     values["_authorized_project"] = lambda project_id: {"id": project_id}
     return SimpleNamespace(**values)
 
@@ -63,6 +64,9 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert "project.analysis_status" in health["methods"]
     assert "project.transcripts" in health["methods"]
     assert "project.update_transcript" in health["methods"]
+    assert "material_library.list" in health["methods"]
+    assert "material_library.activate" in health["methods"]
+    assert "material_library.relink" in health["methods"]
     assert project == {
         "operation": "project_create",
         "name": "演示",
@@ -276,6 +280,143 @@ def test_find_project_by_materials_skips_project_with_revoked_output_root(
     )
 
     assert result == {"project": None}
+
+
+def test_material_library_lists_historical_and_missing_videos(tmp_path) -> None:
+    """验证素材库保留历史目录，并逐项标记可用、变化和丢失文件。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+    available = tmp_path / "available"
+    missing = tmp_path / "missing"
+    available.mkdir()
+    first = available / "first.mp4"
+    first.write_bytes(b"first")
+    changed = available / "changed.mp4"
+    changed.write_bytes(b"changed")
+    backend = _backend()
+    backend._list_records = lambda kind: {
+        "projects": [
+            {
+                "id": "project_available",
+                "name": "可用目录",
+                "materials_dir": str(available),
+                "updated_at": "2026-08-17T10:00:00+00:00",
+            },
+            {
+                "id": "project_missing",
+                "name": "丢失目录",
+                "materials_dir": str(missing),
+                "updated_at": "2026-08-16T10:00:00+00:00",
+            },
+        ],
+        "materials": [
+            {
+                "id": "project_available",
+                "materials": [
+                    {
+                        "id": "material_first",
+                        "path": str(first),
+                        "relative_path": "first.mp4",
+                        "mtime_ns": first.stat().st_mtime_ns,
+                        "duration_ms": 1000,
+                    },
+                    {
+                        "id": "material_changed",
+                        "path": str(changed),
+                        "relative_path": "changed.mp4",
+                        "mtime_ns": changed.stat().st_mtime_ns - 1,
+                        "duration_ms": 2000,
+                    },
+                ],
+            },
+            {
+                "id": "project_missing",
+                "materials": [
+                    {
+                        "id": "material_missing",
+                        "path": str(missing / "lost.mp4"),
+                        "relative_path": "lost.mp4",
+                        "mtime_ns": 1,
+                        "duration_ms": 3000,
+                    }
+                ],
+            },
+        ],
+    }.get(kind, [])
+    backend.project_get_material_analysis_status = lambda *args, **kwargs: {
+        "materials": [
+            {"material_id": "material_first", "status": "completed"},
+            {"material_id": "material_changed", "status": "completed"},
+        ]
+    }
+
+    result = DesktopBridge(backend).dispatch("material_library.list", {})
+
+    assert result["summary"] == {"folders": 2, "videos": 3, "missing": 1}
+    assert [item["availability"] for item in result["folders"][0]["videos"]] == [
+        "available",
+        "changed",
+    ]
+    assert result["folders"][1]["availability"] == "missing"
+    assert result["folders"][1]["videos"][0]["status"] == "missing"
+
+
+def test_material_library_relinks_project_and_index(tmp_path, monkeypatch) -> None:
+    """验证重新定位目录会同步项目授权与历史素材绝对路径。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    target = tmp_path / "target"
+    target.mkdir()
+    output = tmp_path / "output"
+    writes: list[tuple[str, dict]] = []
+    backend = _backend()
+    records = {
+        "projects": [{"id": "project_1", "materials_dir": str(tmp_path / "old")}],
+        "materials": [
+            {
+                "id": "project_1",
+                "materials": [
+                    {
+                        "id": "material_1",
+                        "relative_path": "nested/video.mp4",
+                        "path": str(tmp_path / "old" / "nested" / "video.mp4"),
+                    }
+                ],
+            }
+        ],
+    }
+    backend._list_records = lambda kind: records.get(kind, [])
+    backend._write = lambda kind, record: writes.append((kind, record.copy())) or record
+    backend._authorized_project = lambda project_id: next(
+        item for kind, item in writes if kind == "projects" and item["id"] == project_id
+    )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.authorize_desktop_workspace",
+        lambda materials_dir, output_dir: {
+            "materials_dir": materials_dir,
+            "output_dir": output_dir,
+        },
+    )
+
+    result = DesktopBridge(backend).dispatch(
+        "material_library.relink",
+        {
+            "project_id": "project_1",
+            "materials_dir": str(target),
+            "output_dir": str(output),
+        },
+    )
+
+    assert result["materials_dir"] == str(target.resolve())
+    material_write = next(item for kind, item in writes if kind == "materials")
+    assert material_write["materials"][0]["path"] == str(
+        target.resolve() / "nested" / "video.mp4"
+    )
 
 
 def test_handle_request_returns_structured_error() -> None:
