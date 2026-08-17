@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import shutil
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -9,7 +11,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from threading import RLock
 from time import monotonic
-from typing import Callable
+from typing import Callable, Iterator
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -84,6 +86,39 @@ from video_agent.timeline import Canvas, Clip, Timeline, Track, TrackType
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | {".mp3", ".wav", ".m4a", ".jpg", ".jpeg", ".png"}
 mcp = FastMCP("Video Agent", json_response=True)
+_AGENT_PROGRESS: ContextVar[Callable[[dict], None] | None] = ContextVar(
+    "video_agent_progress", default=None
+)
+
+
+@contextmanager
+def agent_progress_scope(callback: Callable[[dict], None]) -> Iterator[None]:
+    """在当前桌面桥接调用范围内安装Agent进度接收函数。
+
+    参数:
+        callback: 接收阶段、标题和安全说明字典的同步函数。
+
+    返回:
+        进入后可由叙事领域代码发送进度、退出时恢复原上下文的上下文管理器。
+    """
+    token = _AGENT_PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _AGENT_PROGRESS.reset(token)
+
+
+def _emit_agent_progress(phase: str, title: str, detail: str) -> None:
+    """向当前桌面调用发送不包含私密推理的Agent进度。
+
+    参数:
+        phase: 当前工作阶段标识。
+        title: 用户可读的短标题。
+        detail: 候选数量、校验动作或模型接收进度等安全说明。
+    """
+    callback = _AGENT_PROGRESS.get()
+    if callback is not None:
+        callback({"phase": phase, "title": title, "detail": detail})
 _STATE_LOCK = RLock()
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="video-agent")
 _RECOVERED_DATA_DIRS: set[Path] = set()
@@ -2852,23 +2887,46 @@ def _model_logical_plan(
         ModelGatewayError: 模型请求或结构化结果不符合协议时抛出。
     """
     deduplicated = deduplicate_passages(passages)
-    passage_by_id = {item.id: item for item in deduplicated.passages}
-    result = gateway.plan_narrative(
-        requirement,
-        target_duration_ms,
-        [
-            {
-                "id": item.id,
-                "text": item.text,
-                "duration_ms": item.duration_ms,
-                "leading_context_dependency": item.leading_context_dependency,
-            }
-            for item in deduplicated.passages
-        ],
-        previous_passage_ids=previous_passage_ids,
-        variation_index=variation_index,
+    _emit_agent_progress(
+        "selection",
+        "正在清理重复候选",
+        f"{len(passages)} 个原始段落去重后保留 {len(deduplicated.passages)} 个候选",
     )
+    passage_by_id = {item.id: item for item in deduplicated.passages}
+    candidates = [
+        {
+            "id": item.id,
+            "text": item.text,
+            "duration_ms": item.duration_ms,
+            "leading_context_dependency": item.leading_context_dependency,
+        }
+        for item in deduplicated.passages
+    ]
+    progress_callback = _AGENT_PROGRESS.get()
+    if progress_callback is None:
+        result = gateway.plan_narrative(
+            requirement,
+            target_duration_ms,
+            candidates,
+            previous_passage_ids=previous_passage_ids,
+            variation_index=variation_index,
+        )
+    else:
+        # 只有桌面增量协议安装了接收函数时才请求SSE，保持MCP和测试替身兼容。
+        result = gateway.plan_narrative(
+            requirement,
+            target_duration_ms,
+            candidates,
+            previous_passage_ids=previous_passage_ids,
+            variation_index=variation_index,
+            progress_callback=progress_callback,
+        )
     selected = [passage_by_id[item["passage_id"]] for item in result["slots"]]
+    _emit_agent_progress(
+        "selection",
+        "正在校验AI选段",
+        f"AI选择了 {len(selected)} 个完整句段落，正在检查重复和上下文依赖",
+    )
     validate_passage_sequence(selected)
     actual_duration_ms = sum(item.duration_ms for item in selected)
     limitations = []
@@ -3051,6 +3109,11 @@ def edit_plan_logical(
         max_passage_duration_ms,
         selected_material_ids,
     )
+    _emit_agent_progress(
+        "narrative",
+        "已建立可信候选集",
+        f"从 {len(sentences)} 个完整句构建了 {len(passages)} 个候选段落",
+    )
     candidate_fingerprint = _logical_candidate_fingerprint(passages)
     previous_passage_ids: list[str] = []
     variation_index = 0
@@ -3079,6 +3142,11 @@ def edit_plan_logical(
         project_id=project_id,
         previous_passage_ids=previous_passage_ids,
         variation_index=variation_index,
+    )
+    _emit_agent_progress(
+        "narrative",
+        "叙事方案已通过本地校验",
+        f"已生成 {len(plan.slots)} 个叙事槽位，预计成片 {plan.actual_duration_ms / 1000:.1f} 秒",
     )
     passage_by_id = {item.id: item for item in passages}
     slots = []

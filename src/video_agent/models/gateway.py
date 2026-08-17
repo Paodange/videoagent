@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -123,6 +124,7 @@ class OpenAICompatibleModelGateway:
         candidates: list[dict[str, Any]],
         previous_passage_ids: list[str] | None = None,
         variation_index: int = 0,
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict:
         """请求模型仅使用可信候选 ID 规划普通话口播叙事结构。
 
@@ -132,6 +134,7 @@ class OpenAICompatibleModelGateway:
             candidates: 仅含稳定 ID、原始台词、时长和安全元数据的候选列表。
             previous_passage_ids: 上一版方案已选择的可信候选ID。
             variation_index: 从零开始的方案序号，大于零时要求生成备选结构。
+            progress_callback: 可选的安全模型流式进度接收函数。
 
         返回:
             严格校验后的叙事槽位、缺失职责和补拍建议。
@@ -167,12 +170,22 @@ class OpenAICompatibleModelGateway:
             }
             if attempt > 0:
                 request_content["retry_reason"] = "上一响应与上一版候选顺序完全相同，必须更换至少一个候选"
-            result = _validate_narrative_plan(
-                self._request_json(
+            request_json = (
+                self._request_json_stream(
                     system_content,
                     request_content,
                     temperature=0.25 + attempt * 0.2,
-                ),
+                    progress_callback=progress_callback,
+                )
+                if progress_callback is not None
+                else self._request_json(
+                    system_content,
+                    request_content,
+                    temperature=0.25 + attempt * 0.2,
+                )
+            )
+            result = _validate_narrative_plan(
+                request_json,
                 candidate_ids,
             )
             selected_ids = [item["passage_id"] for item in result["slots"]]
@@ -354,6 +367,89 @@ class OpenAICompatibleModelGateway:
             raise ModelGatewayError("模型响应不是有效的结构化 JSON") from error
         if not isinstance(result, dict):
             raise ModelGatewayError("模型响应必须是结构化 JSON 对象")
+        return result
+
+    def _request_json_stream(
+        self,
+        system_content: str,
+        user_content: dict,
+        temperature: float,
+        progress_callback: Callable[[dict[str, Any]], None],
+    ) -> dict:
+        """通过SSE增量接收结构化模型响应并报告安全进度。
+
+        参数:
+            system_content: 约束模型输出协议的系统消息。
+            user_content: 可安全发送给模型的结构化用户消息。
+            temperature: 零到一之间的模型采样温度。
+            progress_callback: 接收阶段、标题和安全摘要的进度函数。
+
+        返回:
+            合并全部增量后解析得到的JSON对象。
+
+        异常:
+            ModelGatewayError: HTTP调用、SSE结构或最终JSON内容不合法时抛出。
+        """
+        if not 0 <= temperature <= 1:
+            raise ValueError("temperature 必须在零到一之间")
+        payload = {
+            "model": self._config.model,
+            "temperature": temperature,
+            "stream": True,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": system_content},
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        user_content, ensure_ascii=False, separators=(",", ":")
+                    ),
+                },
+            ],
+        }
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if self._config.api_key:
+            headers["Authorization"] = f"Bearer {self._config.api_key}"
+        request = Request(
+            self._endpoint(),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        parts: list[str] = []
+        received_size = 0
+        last_reported_size = 0
+        try:
+            with urlopen(request, timeout=self._config.timeout_seconds) as response:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    event = json.loads(data)
+                    delta = event["choices"][0].get("delta", {}).get("content", "")
+                    if not isinstance(delta, str):
+                        raise TypeError("模型流式内容必须是字符串")
+                    parts.append(delta)
+                    received_size += len(delta)
+                    if received_size - last_reported_size >= 24:
+                        last_reported_size = received_size
+                        progress_callback(
+                            {
+                                "phase": "narrative",
+                                "title": "AI正在生成叙事结构",
+                                "detail": f"已接收 {received_size} 个结构化字符，正在持续校验",
+                            }
+                        )
+            result = json.loads("".join(parts))
+        except (HTTPError, URLError, TimeoutError, OSError) as error:
+            raise ModelGatewayError(f"模型流式HTTP调用失败: {error}") from error
+        except (UnicodeError, json.JSONDecodeError, KeyError, IndexError, TypeError) as error:
+            raise ModelGatewayError("模型流式响应不是有效的结构化JSON") from error
+        if not isinstance(result, dict):
+            raise ModelGatewayError("模型流式响应必须是结构化JSON对象")
         return result
 
     def _endpoint(self) -> str:

@@ -33,6 +33,20 @@ class _ModelHandler(BaseHTTPRequestHandler):
             if type(self).response_contents
             else type(self).response_content
         )
+        if type(self).received.get("stream") is True:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for offset in range(0, len(content), 18):
+                event = {
+                    "choices": [
+                        {"delta": {"content": content[offset : offset + 18]}}
+                    ]
+                }
+                self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+            return
         response = {
             "choices": [{"message": {"content": content}}],
         }
@@ -228,6 +242,38 @@ def test_gateway_plans_narrative_with_existing_passage_ids(model_server) -> None
         "variation_index": 0,
     }
     assert _ModelHandler.received["temperature"] == 0.25
+
+
+def test_gateway_streams_safe_narrative_progress(model_server) -> None:
+    """验证叙事规划通过SSE接收内容并报告安全增量进度。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "slots": [
+                {"role": "hook", "passage_id": "passage-1", "reason": "提出问题"}
+            ],
+            "missing_roles": [],
+            "reshoot_suggestions": [],
+        }
+    )
+    events = []
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.plan_narrative(
+        "生成叙事",
+        3000,
+        [{"id": "passage-1", "text": "为什么需要规划？", "duration_ms": 1000}],
+        progress_callback=events.append,
+    )
+
+    assert result["slots"][0]["passage_id"] == "passage-1"
+    assert _ModelHandler.received["stream"] is True
+    assert events
+    assert events[-1]["phase"] == "narrative"
+    assert "结构化字符" in events[-1]["detail"]
 
 
 def test_gateway_requests_alternative_narrative_with_previous_candidates(

@@ -31,6 +31,9 @@ public partial class MainWindow : Window
     private string? _preparedJianyingPackage;
     private string? _preparedJianyingProjectName;
     private IReadOnlyList<string> _selectedMaterialIds = [];
+    private string? _agentRunId;
+    private long _agentRunStartedAt;
+    private int _agentEventSequence;
 
     /// <summary>
     /// 初始化桌面主窗口。
@@ -915,6 +918,7 @@ public partial class MainWindow : Window
 
         try
         {
+            EnsureAgentRun();
             PostWorkflowStatus(0, "running", "正在理解创作需求", phase: "requirement");
             var (report, analysisStatus) = await PrepareMaterialsForGenerationAsync(
                 cancellationToken);
@@ -978,7 +982,8 @@ public partial class MainWindow : Window
                         ? selectedMaterialIds
                         : null,
                 },
-                cancellationToken);
+                cancellationToken,
+                HandleBridgeAgentProgress);
             _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
             PostWorkflowStatus(
                 2,
@@ -1011,6 +1016,11 @@ public partial class MainWindow : Window
             var previewPath = renderStatus.GetProperty("result").GetProperty("output").GetString()
                 ?? throw new InvalidOperationException("预览任务未返回输出文件");
             var previewUrl = PrepareMediaUrl(previewPath, _currentEditId);
+            PostAgentEvent(
+                "render",
+                "completed",
+                "视频预览已生成",
+                "完整句片段、原声和同步字幕已经写入可编辑时间线");
             PostWebMessage(new
             {
                 type = "generation-completed",
@@ -1027,6 +1037,7 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
+            PostAgentEvent("workflow", "cancelled", "创作任务已停止", "用户取消了当前任务");
             PostWebMessage(new { type = "workflow-cancelled", message = "已取消当前创作任务" });
         }
         catch (Exception error)
@@ -1237,6 +1248,7 @@ public partial class MainWindow : Window
             {
                 throw new InvalidOperationException("目标时长必须大于零");
             }
+            StartAgentRun();
             PostWorkflowStatus(
                 0,
                 "running",
@@ -1251,6 +1263,11 @@ public partial class MainWindow : Window
                     target_duration_ms = targetDurationMs,
                     narrative,
                 });
+            PostAgentEvent(
+                "requirement",
+                "completed",
+                "创作需求已解析",
+                "已整理主题、时长、叙事、受众、重点和限制，等待用户确认");
             PostWebMessage(new
             {
                 type = "generation-requirement-parsed",
@@ -1326,7 +1343,8 @@ public partial class MainWindow : Window
                         ? _selectedMaterialIds
                         : null,
                 },
-                cancellationToken);
+                cancellationToken,
+                HandleBridgeAgentProgress);
             _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
             PostWebMessage(new
             {
@@ -2020,6 +2038,94 @@ public partial class MainWindow : Window
             phase,
             context,
         });
+        if (!string.Equals(context, "material-workspace", StringComparison.Ordinal))
+        {
+            PostAgentEvent(
+                phase ?? "workflow",
+                status,
+                message,
+                message,
+                progress,
+                current,
+                total);
+        }
+    }
+
+    /// <summary>
+    /// 创建新的对话执行批次并重置事件序号和耗时基准。
+    /// </summary>
+    private void StartAgentRun()
+    {
+        _agentRunId = $"run-{Guid.NewGuid():N}";
+        _agentRunStartedAt = Environment.TickCount64;
+        _agentEventSequence = 0;
+    }
+
+    /// <summary>
+    /// 确保当前创作或修订流程存在可追加事件的执行批次。
+    /// </summary>
+    private void EnsureAgentRun()
+    {
+        if (_agentRunId is null)
+        {
+            StartAgentRun();
+        }
+    }
+
+    /// <summary>
+    /// 把Python模型网关返回的安全流式进度转发到对话事件流。
+    /// </summary>
+    /// <param name="progress">包含阶段、标题和安全说明的桥接增量事件。</param>
+    private void HandleBridgeAgentProgress(JsonElement progress)
+    {
+        var phase = progress.TryGetProperty("phase", out var phaseElement)
+            ? phaseElement.GetString() ?? "narrative"
+            : "narrative";
+        var title = progress.TryGetProperty("title", out var titleElement)
+            ? titleElement.GetString() ?? "AI正在生成叙事方案"
+            : "AI正在生成叙事方案";
+        var detail = progress.TryGetProperty("detail", out var detailElement)
+            ? detailElement.GetString() ?? title
+            : title;
+        PostAgentEvent(phase, "running", title, detail);
+    }
+
+    /// <summary>
+    /// 向WebView2追加一条可去重、可计时的Agent会话事件。
+    /// </summary>
+    /// <param name="phase">扫描、转录、叙事、选段或渲染阶段。</param>
+    /// <param name="status">running、completed、failed或cancelled状态。</param>
+    /// <param name="title">用户可快速浏览的事件标题。</param>
+    /// <param name="detail">不包含模型私密推理的执行依据或结果摘要。</param>
+    /// <param name="progress">可选的阶段百分比。</param>
+    /// <param name="current">可选的当前素材序号。</param>
+    /// <param name="total">可选的素材总数。</param>
+    private void PostAgentEvent(
+        string phase,
+        string status,
+        string title,
+        string detail,
+        int? progress = null,
+        int? current = null,
+        int? total = null)
+    {
+        EnsureAgentRun();
+        var sequence = Interlocked.Increment(ref _agentEventSequence);
+        PostWebMessage(new
+        {
+            type = "agent-event",
+            runId = _agentRunId,
+            eventId = $"{_agentRunId}-{sequence}",
+            phase,
+            status,
+            title,
+            detail,
+            progress,
+            current,
+            total,
+            elapsedMs = Math.Max(0, Environment.TickCount64 - _agentRunStartedAt),
+            createdAt = DateTimeOffset.Now,
+        });
     }
 
     /// <summary>
@@ -2028,6 +2134,7 @@ public partial class MainWindow : Window
     /// <param name="message">已经安全处理的用户可读错误说明。</param>
     private void PostWorkflowFailure(string message)
     {
+        PostAgentEvent("workflow", "failed", "任务未完成", message);
         PostWebMessage(new { type = "workflow-failed", message });
     }
 }

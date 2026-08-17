@@ -5,6 +5,7 @@ import sys
 import threading
 import uuid
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, TextIO
@@ -466,11 +467,16 @@ class DesktopBridge:
             self._backend._write("materials", index)
         return self._backend._authorized_project(project_id)
 
-    def handle_request(self, request: object) -> dict:
+    def handle_request(
+        self,
+        request: object,
+        progress_callback: Callable[[dict], None] | None = None,
+    ) -> dict:
         """校验并处理一条桌面JSON请求，统一封装成功或失败响应。
 
         参数:
             request: 反序列化后的请求对象。
+            progress_callback: 可选的桌面协议增量事件接收函数。
 
         返回:
             包含请求ID、成功标记以及结果或安全错误的响应。
@@ -487,11 +493,15 @@ class DesktopBridge:
                 raise ValueError("桌面请求method不能为空")
             if not isinstance(params, dict):
                 raise ValueError("桌面请求params必须是JSON对象")
-            return {
-                "id": request_id,
-                "ok": True,
-                "result": self.dispatch(method, params),
-            }
+            scope_factory = getattr(self._backend, "agent_progress_scope", None)
+            scope = (
+                scope_factory(progress_callback)
+                if progress_callback is not None and callable(scope_factory)
+                else nullcontext()
+            )
+            with scope:
+                result = self.dispatch(method, params)
+            return {"id": request_id, "ok": True, "result": result}
         except Exception as error:
             message = (
                 self._backend._safe_error_message(error)
@@ -530,7 +540,26 @@ def serve(
                 },
             }
         else:
-            response = bridge.handle_request(request)
+            request_id = request.get("id") if isinstance(request, dict) else None
+
+            def emit_progress(event: dict) -> None:
+                """把领域层进度立即写为同请求ID的增量协议消息。
+
+                参数:
+                    event: 不包含私密推理的阶段、标题和说明。
+                """
+                output_stream.write(
+                    json.dumps(
+                        {"id": request_id, "event": event}, ensure_ascii=False
+                    )
+                    + "\n"
+                )
+                output_stream.flush()
+
+            streaming = isinstance(request, dict) and request.get("stream") is True
+            response = bridge.handle_request(
+                request, emit_progress if streaming else None
+            )
         output_stream.write(json.dumps(response, ensure_ascii=False) + "\n")
         output_stream.flush()
 

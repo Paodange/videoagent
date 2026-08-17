@@ -67,12 +67,14 @@ public sealed class DesktopBridgeClient : IAsyncDisposable
     /// <param name="method">桌面协议方法名。</param>
     /// <param name="parameters">传给领域工具的业务参数对象。</param>
     /// <param name="cancellationToken">取消等待响应的令牌。</param>
+    /// <param name="progressCallback">可选的同请求增量Agent事件接收函数。</param>
     /// <returns>调用成功后的领域结果文档，由调用方释放。</returns>
     /// <exception cref="InvalidOperationException">进程未启动、意外退出或后端返回业务错误时抛出。</exception>
     public async Task<JsonDocument> InvokeAsync(
         string method,
         object parameters,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Action<JsonElement>? progressCallback = null)
     {
         var process = _process;
         if (process is null || process.HasExited)
@@ -88,27 +90,34 @@ public sealed class DesktopBridgeClient : IAsyncDisposable
                 id = Guid.NewGuid().ToString("N"),
                 method,
                 @params = parameters,
+                stream = progressCallback is not null,
             });
             await process.StandardInput.WriteLineAsync(request.AsMemory(), cancellationToken);
             await process.StandardInput.FlushAsync(cancellationToken);
-            var line = await process.StandardOutput.ReadLineAsync(cancellationToken);
-            if (line is null)
+            while (true)
             {
-                throw new InvalidOperationException("桌面桥接进程未返回响应");
-            }
+                var line = await process.StandardOutput.ReadLineAsync(cancellationToken);
+                if (line is null)
+                {
+                    throw new InvalidOperationException("桌面桥接进程未返回响应");
+                }
 
-            var response = JsonDocument.Parse(line);
-            if (!response.RootElement.GetProperty("ok").GetBoolean())
-            {
-                var error = response.RootElement.GetProperty("error");
-                var message = error.GetProperty("message").GetString();
-                response.Dispose();
-                throw new InvalidOperationException(message ?? "桌面后端调用失败");
-            }
+                using var response = JsonDocument.Parse(line);
+                if (response.RootElement.TryGetProperty("event", out var progress))
+                {
+                    progressCallback?.Invoke(progress);
+                    continue;
+                }
+                if (!response.RootElement.GetProperty("ok").GetBoolean())
+                {
+                    var error = response.RootElement.GetProperty("error");
+                    var message = error.GetProperty("message").GetString();
+                    throw new InvalidOperationException(message ?? "桌面后端调用失败");
+                }
 
-            var result = response.RootElement.GetProperty("result").GetRawText();
-            response.Dispose();
-            return JsonDocument.Parse(result);
+                var result = response.RootElement.GetProperty("result").GetRawText();
+                return JsonDocument.Parse(result);
+            }
         }
         finally
         {

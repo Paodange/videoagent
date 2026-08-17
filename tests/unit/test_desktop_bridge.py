@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import contextmanager
 from io import StringIO
 from types import SimpleNamespace
 
@@ -485,6 +486,62 @@ def test_handle_request_returns_structured_error() -> None:
         "ok": False,
         "error": {"type": "ValueError", "message": "桌面请求必须是JSON对象"},
     }
+
+
+def test_serve_streams_agent_events_before_final_response() -> None:
+    """验证桌面JSON行协议会在最终结果前写出同请求的Agent增量事件。"""
+    backend = _backend()
+    active_callback = None
+
+    @contextmanager
+    def progress_scope(callback):
+        """安装测试调用使用的临时进度函数。
+
+        参数:
+            callback: 桌面桥接提供的事件写出函数。
+
+        返回:
+            退出时清理临时进度函数的上下文管理器。
+        """
+        nonlocal active_callback
+        active_callback = callback
+        try:
+            yield
+        finally:
+            active_callback = None
+
+    def plan_logical(**params) -> dict:
+        """发送一条进度并返回模拟叙事结果。
+
+        参数:
+            params: 桌面协议传入的叙事规划参数。
+
+        返回:
+            包含输入参数的模拟结果。
+        """
+        assert active_callback is not None
+        active_callback(
+            {"phase": "narrative", "title": "正在生成", "detail": "已接收24个字符"}
+        )
+        return {"id": "plan-1", **params}
+
+    backend.agent_progress_scope = progress_scope
+    backend.edit_plan_logical = plan_logical
+    bridge = DesktopBridge(backend)
+    bridge._handlers["edit.plan_logical"] = plan_logical
+    output = StringIO()
+    serve(
+        StringIO(
+            '{"id":"stream-1","method":"edit.plan_logical","params":{"project_id":"p","requirement":"r"},"stream":true}\n'
+        ),
+        output,
+        bridge,
+    )
+
+    messages = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert messages[0]["event"]["phase"] == "narrative"
+    assert messages[1]["ok"] is True
+    assert messages[1]["result"]["id"] == "plan-1"
 
 
 def test_serve_handles_multiple_lines_and_invalid_json() -> None:
