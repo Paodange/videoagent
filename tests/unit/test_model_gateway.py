@@ -21,6 +21,7 @@ class _ModelHandler(BaseHTTPRequestHandler):
     received: dict | None = None
     received_requests: list[dict] = []
     authorization: str | None = None
+    emit_reasoning_chunks = False
 
     def do_POST(self) -> None:
         """接收请求并返回 OpenAI-compatible Chat Completions 响应。"""
@@ -37,6 +38,20 @@ class _ModelHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if type(self).emit_reasoning_chunks:
+                for reasoning in ("正在分析候选", "正在组织结构"):
+                    event = {
+                        "choices": [
+                            {
+                                "delta": {
+                                    "content": None,
+                                    "reasoning_content": reasoning,
+                                }
+                            }
+                        ]
+                    }
+                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                    self.wfile.flush()
             for offset in range(0, len(content), 18):
                 event = {
                     "choices": [
@@ -75,6 +90,7 @@ def model_server():
     """
     _ModelHandler.response_contents = []
     _ModelHandler.received_requests = []
+    _ModelHandler.emit_reasoning_chunks = False
     server = ThreadingHTTPServer(("127.0.0.1", 0), _ModelHandler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -273,7 +289,39 @@ def test_gateway_streams_safe_narrative_progress(model_server) -> None:
     assert _ModelHandler.received["stream"] is True
     assert events
     assert events[-1]["phase"] == "narrative"
-    assert "结构化字符" in events[-1]["detail"]
+    assert "流式分块" in events[-1]["detail"]
+
+
+def test_gateway_reports_safe_progress_for_deepseek_reasoning_chunks(model_server) -> None:
+    """验证DeepSeek思考模式正文到达前也会产生安全流式心跳。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.emit_reasoning_chunks = True
+    _ModelHandler.response_content = json.dumps(
+        {
+            "slots": [
+                {"role": "hook", "passage_id": "passage-1", "reason": "提出问题"}
+            ],
+            "missing_roles": [],
+            "reshoot_suggestions": [],
+        }
+    )
+    events = []
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.plan_narrative(
+        "生成叙事",
+        3000,
+        [{"id": "passage-1", "text": "为什么需要规划？", "duration_ms": 1000}],
+        progress_callback=events.append,
+    )
+
+    assert result["slots"][0]["passage_id"] == "passage-1"
+    assert events
+    assert events[0]["detail"].startswith("模型已返回 1 个流式分块")
+    assert all("正在分析候选" not in event["detail"] for event in events)
 
 
 def test_gateway_requests_alternative_narrative_with_previous_candidates(

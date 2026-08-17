@@ -5,6 +5,7 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -456,7 +457,9 @@ class OpenAICompatibleModelGateway:
         )
         parts: list[str] = []
         received_size = 0
+        received_chunks = 0
         last_reported_size = 0
+        last_reported_at = monotonic()
         try:
             with urlopen(request, timeout=self._config.timeout_seconds) as response:
                 for raw_line in response:
@@ -467,18 +470,30 @@ class OpenAICompatibleModelGateway:
                     if data == "[DONE]":
                         break
                     event = json.loads(data)
-                    delta = event["choices"][0].get("delta", {}).get("content", "")
-                    if not isinstance(delta, str):
+                    delta_payload = event["choices"][0].get("delta", {})
+                    delta = delta_payload.get("content") or ""
+                    reasoning_delta = delta_payload.get("reasoning_content") or ""
+                    if not isinstance(delta, str) or not isinstance(reasoning_delta, str):
                         raise TypeError("模型流式内容必须是字符串")
+                    received_chunks += 1
                     parts.append(delta)
                     received_size += len(delta)
-                    if received_size - last_reported_size >= 24:
+                    now = monotonic()
+                    content_advanced = received_size - last_reported_size >= 24
+                    heartbeat_due = bool(reasoning_delta) and (
+                        received_chunks == 1 or now - last_reported_at >= 1.0
+                    )
+                    if content_advanced or heartbeat_due:
                         last_reported_size = received_size
+                        last_reported_at = now
                         progress_callback(
                             {
                                 "phase": "narrative",
                                 "title": "AI正在生成叙事结构",
-                                "detail": f"已接收 {received_size} 个结构化字符，正在持续校验",
+                                "detail": (
+                                    f"模型已返回 {received_chunks} 个流式分块，"
+                                    "正在生成并校验可执行方案"
+                                ),
                             }
                         )
             result = json.loads("".join(parts))

@@ -6,6 +6,7 @@ import {
   buildRequirementDescription,
   buildRevisionClipContext,
   durationToMilliseconds,
+  getLiveAgentEventElapsedMs,
   millisecondsToDurationInput,
   normalizeCreativeConstraints,
   resolvePrimaryWorkflowAction,
@@ -66,4 +67,11 @@ test("normalizes confirmed creative constraints before sending to host", () => {
   );
   assert.equal(normalizeCreativeConstraints(Array.from({ length: 20 }, (_, index) => `约束${index}`)).length, 12);
   assert.deepEqual(normalizeCreativeConstraints("完整句优先"), []);
+});
+
+test("keeps a running Agent event timer moving between host events", () => {
+  const event = { status: "running", elapsedMs: 4000, createdAt: "2026-08-17T12:00:00.000Z" };
+
+  assert.equal(getLiveAgentEventElapsedMs(event, Date.parse("2026-08-17T12:00:03.000Z"), true), 7000);
+  assert.equal(getLiveAgentEventElapsedMs(event, Date.parse("2026-08-17T12:00:03.000Z"), false), 4000);
 });

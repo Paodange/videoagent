@@ -131,3 +131,18 @@ export function resolvePrimaryWorkflowAction(state) {
   if (state.hasEdit) return { action: "revise", label: "修改当前成片" };
   return { action: "generate", label: "生成视频" };
 }
+
+/**
+ * 计算Agent事件在当前时刻应显示的连续耗时。
+ * @param {{status?: string, elapsedMs?: number, createdAt?: string | number}} event 宿主事件状态、到达时累计耗时和创建时间。
+ * @param {number} now 当前浏览器毫秒时间戳。
+ * @param {boolean} generating 当前工作流是否仍在生成。
+ * @returns {number} 不小于零并在运行事件期间持续增长的毫秒数。
+ */
+export function getLiveAgentEventElapsedMs(event, now, generating) {
+  const base = Math.max(0, Number(event?.elapsedMs) || 0);
+  if (!generating || event?.status !== "running") return base;
+  const createdAt = new Date(event?.createdAt ?? Number.NaN).getTime();
+  if (!Number.isFinite(createdAt)) return base;
+  return base + Math.max(0, now - createdAt);
+}

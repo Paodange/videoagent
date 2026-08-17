@@ -29,7 +29,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { applyRequirementDescription, buildRequirementDescription, buildRevisionClipContext, durationToMilliseconds, millisecondsToDurationInput, normalizeCreativeConstraints } from "./creation-options.js";
+import { applyRequirementDescription, buildRequirementDescription, buildRevisionClipContext, durationToMilliseconds, getLiveAgentEventElapsedMs, millisecondsToDurationInput, normalizeCreativeConstraints } from "./creation-options.js";
 import { postHostMessage } from "./host-bridge.js";
 
 const initialPrompt = "";
@@ -488,12 +488,18 @@ function AgentExecution({ activePhase, generating, completed, progress, message,
  * @returns {JSX.Element | null} 按到达顺序展示的实时事件流。
  */
 function AgentEventStream({ events, generating }) {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!generating) return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [generating]);
   if (!events.length) return null;
   return <section className="agent-event-stream" aria-live="polite" aria-label="Agent实时执行记录">
     <header><strong>Agent 执行记录</strong>{generating && <span className="live-dot">实时</span>}</header>
     <div>{events.map((event) => <article className={`agent-event ${event.status ?? "running"}`} key={event.eventId}>
       <span className="agent-event-marker">{event.status === "completed" ? <Check weight="bold" /> : event.status === "failed" ? <X weight="bold" /> : <span className="pulse-dot" />}</span>
-      <div><strong>{event.title}</strong><p>{event.detail}</p><small>{Math.round((event.elapsedMs ?? 0) / 1000)}秒{event.total ? ` · ${event.current ?? 0}/${event.total}` : ""}</small></div>
+      <div><strong>{event.title}</strong><p>{event.detail}</p><small>{Math.round(getLiveAgentEventElapsedMs(event, now, generating) / 1000)}秒{event.total ? ` · ${event.current ?? 0}/${event.total}` : ""}</small></div>
       {event.progress != null && <span className="agent-event-percent">{Math.round(event.progress)}%</span>}
     </article>)}</div>
   </section>;
