@@ -29,7 +29,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { durationToMilliseconds, millisecondsToDurationInput, normalizeCreativeConstraints } from "./creation-options.js";
+import { applyRequirementDescription, buildRequirementDescription, durationToMilliseconds, millisecondsToDurationInput, normalizeCreativeConstraints } from "./creation-options.js";
 import { postHostMessage } from "./host-bridge.js";
 
 const initialPrompt = "";
@@ -336,6 +336,15 @@ function RequirementCompletionDialog({ original, proposed, materialBasis, onAppl
 }
 
 /**
+ * 展示本地生成的需求描述，并在已有文案时要求用户明确选择替换或追加。
+ * @param {{current: string, generated: string, onApply: (mode: "replace" | "append") => void, onClose: () => void}} props 当前文案、生成结果和确认回调。
+ * @returns {JSX.Element} 需求描述预览确认弹窗。
+ */
+function RequirementDraftDialog({ current, generated, onApply, onClose }) {
+  return <div className="modal-backdrop" role="presentation" onMouseDown={onClose}><section className="narrative-dialog requirement-draft-dialog" role="dialog" aria-modal="true" aria-labelledby="requirement-draft-title" onMouseDown={(event) => event.stopPropagation()}><div className="dialog-header"><div><span className="status-chip ready"><MagicWand />快捷描述</span><h2 id="requirement-draft-title">应用生成的需求描述</h2><p>根据当前主题、时长和叙事方式在本地生成，不会调用AI模型。</p></div><button aria-label="关闭需求描述预览" onClick={onClose}><X /></button></div><div className="requirement-draft-preview"><strong>生成结果</strong><p>{generated}</p></div><div className="requirement-current-preview"><strong>当前文案</strong><p>{current}</p></div><div className="dialog-actions"><button className="secondary-button" onClick={onClose}>取消</button><button className="secondary-button" onClick={() => onApply("replace")}>替换原文</button><button className="primary" onClick={() => onApply("append")}><Plus />追加到原文</button></div></section></div>;
+}
+
+/**
  * 渲染基于真实素材字幕生成的主题、时长和叙事方式建议。
  * @param {{suggestion: Record<string, unknown>, current: Record<string, unknown>, onApply: (settings: Record<string, unknown>) => void}} props AI建议、当前设置和继续规划回调。
  * @returns {JSX.Element} 素材创作建议确认弹窗。
@@ -423,6 +432,29 @@ function AgentCreationPage(props) {
     onGenerate, onOptimize,
   } = props;
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [requirementDraft, setRequirementDraft] = useState(null);
+  /** 根据当前快捷选项生成描述；已有文案时等待用户确认应用方式。 */
+  const generateRequirementDraft = () => {
+    try {
+      const generated = buildRequirementDescription({ theme, duration, narrative });
+      if (!prompt.trim()) {
+        setPrompt(generated);
+        return;
+      }
+      setRequirementDraft(generated);
+    } catch (draftError) {
+      setError(draftError.message);
+    }
+  };
+  /** 按用户选择替换或追加快捷描述，并关闭确认弹窗。 */
+  const applyRequirementDraft = (mode) => {
+    try {
+      setPrompt(applyRequirementDescription(prompt, requirementDraft, mode));
+      setRequirementDraft(null);
+    } catch (draftError) {
+      setError(draftError.message);
+    }
+  };
   return <section className="agent-page">
     <header className="agent-header"><div className="agent-title"><h1>AI 视频创作 Agent</h1><button className={modelSettings.model_ready ? "model-badge ready" : "model-badge"} onClick={() => onNavigate("settings")}><span />{modelSettings.model_ready ? "模型已就绪" : "未配置AI模型"}</button></div><button className="outline-action" onClick={() => onNavigate("materials")}><FolderOpen />打开工作区</button></header>
     <div className="conversation-scroll">
@@ -430,11 +462,11 @@ function AgentCreationPage(props) {
       {workflowStartedAt && <div className="user-message"><span>{prompt || `制作一个${duration}秒的${theme}主题视频`}</span><User size={22} /></div>}
       <div className="agent-message"><span className="agent-avatar">SA</span><div className="agent-message-body"><div className="agent-name">SuperAgent <time>{workflowStartedAt ? new Date(workflowStartedAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }) : ""}</time></div><p>{workflowStartedAt ? "好的，我会自动扫描并分析所有素材，完成叙事规划并生成视频，请稍候。" : "选择素材并描述你希望生成的视频。开始后，我会在这里实时汇报扫描、分析、叙事和生成进度。"}</p><AgentExecution activePhase={activePhase} generating={generating} completed={Boolean(edit) && !generating} progress={materialProgress} message={workflowMessage} startedAt={workflowStartedAt} onCancel={onGenerate} />{edit && !generating ? <div className="generation-result"><div><Check weight="bold" /><span><strong>视频预览已生成</strong><small>{getVideoClips(edit).length} 个完整句片段 · {getSubtitleClips(edit).length} 条字幕</small></span></div><button onClick={() => onNavigate("materials")}>查看并编辑<ArrowRight /></button>{previewUrl && <video src={previewUrl} controls preload="metadata" />}</div> : null}</div></div>
     </div>
-    <footer className="agent-composer"><div className="project-line"><span>当前项目 · {materials[0]?.name ?? "尚未选择素材"} · {analysisReady ? "分析已就绪" : materials.length ? "生成时自动分析" : "0 个素材目录"}</span><button onClick={() => setSettingsOpen((value) => !value)}>{settingsOpen ? "收起创作设置" : "创作设置"}</button></div>{settingsOpen && <div className="composer-options"><ChoiceGroup label="主题" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} customPlaceholder="自定义主题" /><DurationChoiceGroup value={duration} onChange={setDuration} /><ChoiceGroup label="叙事" values={["故事叙述", "观点递进", "问题—解决", "痛点—价值", "案例证明", "前后对比", "清单讲解", "故事弧线"]} value={narrative} onChange={setNarrative} customPlaceholder="自定义叙事" /></div>}
+    <footer className="agent-composer"><div className="project-line"><span>当前项目 · {materials[0]?.name ?? "尚未选择素材"} · {analysisReady ? "分析已就绪" : materials.length ? "生成时自动分析" : "0 个素材目录"}</span><div className="project-line-actions"><button disabled={generating} onClick={generateRequirementDraft}><MagicWand />根据设置生成描述</button><button onClick={() => setSettingsOpen((value) => !value)}>{settingsOpen ? "收起创作设置" : "创作设置"}</button></div></div>{settingsOpen && <div className="composer-options"><ChoiceGroup label="主题" values={["招聘", "团队氛围", "员工故事", "服务专业"]} value={theme} onChange={setTheme} customPlaceholder="自定义主题" /><DurationChoiceGroup value={duration} onChange={setDuration} /><ChoiceGroup label="叙事" values={["故事叙述", "观点递进", "问题—解决", "痛点—价值", "案例证明", "前后对比", "清单讲解", "故事弧线"]} value={narrative} onChange={setNarrative} customPlaceholder="自定义叙事" /></div>}
       <textarea value={prompt} maxLength={1000} disabled={generating} placeholder="例如：用招聘素材剪一条20秒、有完整叙事的视频" onChange={(event) => setPrompt(event.target.value)} aria-label="视频创作需求" />
       {creativeConstraints.length > 0 && <div className="composer-constraints"><strong>AI约束</strong>{creativeConstraints.map((item) => <span key={item}>{item}</span>)}<button onClick={() => setCreativeConstraints([])}>清除</button></div>}
       <div className="composer-actions"><button className="attach-material" disabled={generating} onClick={onChooseMaterials}><FolderOpen />{materials.length ? "更换素材" : "添加素材"}</button><button className="optimize-action" disabled={completingRequirements || !analysisReady || generating} onClick={onOptimize} title={analysisReady ? "基于真实字幕补全需求" : "首次生成完成分析后可用"}><MagicWand />{completingRequirements ? "AI补全中" : "智能补全约束"}</button><span>{materialSummary}</span><button className={generating ? "generate-action stopping" : "generate-action"} onClick={onGenerate}>{generating ? <Pause weight="fill" /> : <Play weight="fill" />}{generating ? "停止生成" : edit ? "重新生成视频" : "生成视频"}</button></div>
-    </footer>
+    </footer>{requirementDraft && <RequirementDraftDialog current={prompt} generated={requirementDraft} onApply={applyRequirementDraft} onClose={() => setRequirementDraft(null)} />}
   </section>;
 }
 

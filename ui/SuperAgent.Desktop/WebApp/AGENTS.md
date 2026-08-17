@@ -16,3 +16,4 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Put material status, transcript correction, preview, and clip editing in a separate `素材工作区` page.
 - Keep an independent material analysis action in `素材工作区`; it scans first, reports per-file progress, and refreshes transcripts without starting video generation.
 - Preserve the current SuperAgent blue-and-white visual language and use the confirmed generated mocks as the layout source of truth.
+- Treat creation settings as optional prompt-building shortcuts: never rewrite the user's natural-language requirement automatically; only generate a local requirement draft after an explicit click, and require replace-or-append confirmation when text already exists.

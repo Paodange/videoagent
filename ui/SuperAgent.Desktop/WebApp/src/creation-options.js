@@ -44,6 +44,51 @@ export function normalizeCreativeConstraints(values) {
 }
 
 /**
+ * 根据创作快捷选项生成可继续编辑的自然语言需求描述。
+ * @param {{theme: string, duration: string | number, narrative: string}} settings 主题、目标秒数和叙事方式。
+ * @returns {string} 包含基础剪辑质量约束的本地需求描述。
+ * @throws {RangeError} 目标时长不是5到600秒内的有效数字时抛出。
+ * @throws {TypeError} 主题或叙事方式为空时抛出。
+ */
+export function buildRequirementDescription({ theme, duration, narrative }) {
+  const normalizedTheme = String(theme ?? "").trim();
+  const normalizedNarrative = String(narrative ?? "").trim();
+  if (!normalizedTheme || !normalizedNarrative) {
+    throw new TypeError("主题和叙事方式不能为空");
+  }
+  const durationMs = durationToMilliseconds(duration);
+  const seconds = millisecondsToDurationInput(durationMs);
+  return `请使用当前素材制作一条约${seconds}秒的${normalizedTheme}主题视频，采用“${normalizedNarrative}”的叙事结构。在保证句子完整的前提下，确保内容前后连贯、逻辑清晰，避免重复，并保留视频原声。`;
+}
+
+/**
+ * 按用户确认方式把快捷设置描述应用到当前自然语言需求。
+ * @param {string} current 当前需求输入框内容。
+ * @param {string} generated 根据创作设置生成的描述。
+ * @param {"replace" | "append"} mode 替换或追加方式。
+ * @param {number} maxLength 输入框允许的最大字符数。
+ * @returns {string} 可直接写回输入框的需求文本。
+ * @throws {RangeError} 合并结果超过输入框最大长度时抛出。
+ * @throws {TypeError} 应用方式不受支持时抛出。
+ */
+export function applyRequirementDescription(current, generated, mode, maxLength = 1000) {
+  const description = String(generated ?? "").trim();
+  const existing = String(current ?? "").trim();
+  let result;
+  if (mode === "replace") {
+    result = description;
+  } else if (mode === "append") {
+    result = existing ? `${existing}\n\n${description}` : description;
+  } else {
+    throw new TypeError("需求描述应用方式必须是replace或append");
+  }
+  if (result.length > maxLength) {
+    throw new RangeError(`需求描述不能超过${maxLength}个字符`);
+  }
+  return result;
+}
+
+/**
  * 根据统一生成与导入状态计算固定底部主操作。
  * @param {{importing: boolean, generating: boolean, materialSelected: boolean, stage: number, hasEdit: boolean}} state 当前桌面工作流状态。
  * @returns {{action: string, label: string}} 主操作标识和用户可见标签。

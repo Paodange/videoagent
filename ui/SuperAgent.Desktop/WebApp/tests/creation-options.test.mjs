@@ -2,11 +2,30 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  applyRequirementDescription,
+  buildRequirementDescription,
   durationToMilliseconds,
   millisecondsToDurationInput,
   normalizeCreativeConstraints,
   resolvePrimaryWorkflowAction,
 } from "../src/creation-options.js";
+
+test("builds an editable requirement from creation shortcuts", () => {
+  const description = buildRequirementDescription({ theme: "招聘", duration: "20", narrative: "问题—解决" });
+
+  assert.match(description, /约20秒/);
+  assert.match(description, /招聘主题/);
+  assert.match(description, /问题—解决/);
+  assert.match(description, /句子完整/);
+  assert.match(description, /保留视频原声/);
+});
+
+test("applies a generated requirement only with an explicit merge mode", () => {
+  assert.equal(applyRequirementDescription("原始要求", "快捷描述", "replace"), "快捷描述");
+  assert.equal(applyRequirementDescription("原始要求", "快捷描述", "append"), "原始要求\n\n快捷描述");
+  assert.throws(() => applyRequirementDescription("", "快捷描述", "unknown"), /replace或append/);
+  assert.throws(() => applyRequirementDescription("已有", "过长描述", "append", 4), /不能超过4/);
+});
 
 test("converts custom duration seconds to milliseconds", () => {
   assert.equal(durationToMilliseconds("37.5"), 37500);
