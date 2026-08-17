@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     private string? _preparedJianyingEditId;
     private string? _preparedJianyingPackage;
     private string? _preparedJianyingProjectName;
+    private IReadOnlyList<string> _selectedMaterialIds = [];
 
     /// <summary>
     /// 初始化桌面主窗口。
@@ -77,6 +78,7 @@ public partial class MainWindow : Window
             await _bridge.StartAsync();
             WriteDesktopLog("bridge.ready", "桌面桥接健康检查通过");
             await LoadModelSettingsAsync();
+            await LoadMaterialLibraryAsync();
         }
         catch (Exception error)
         {
@@ -126,6 +128,15 @@ public partial class MainWindow : Window
                 break;
             case "load-material-workspace":
                 await LoadMaterialWorkspaceAsync();
+                break;
+            case "load-material-library":
+                await LoadMaterialLibraryAsync();
+                break;
+            case "activate-material-folder":
+                await ActivateMaterialFolderAsync(message.RootElement);
+                break;
+            case "relink-material-folder":
+                await RelinkMaterialFolderAsync(message.RootElement);
                 break;
             case "update-transcript-span":
                 await UpdateTranscriptSpanAsync(message.RootElement);
@@ -292,15 +303,21 @@ public partial class MainWindow : Window
             _currentProjectId = null;
             _currentEditId = null;
             _currentNarrativePlanId = null;
+            _selectedMaterialIds = [];
+            await EnsureCurrentProjectAsync(
+                CancellationToken.None,
+                "library-registration");
             // 素材通过带Range支持的请求处理器读取，避免虚拟目录映射加载大媒体过慢。
             PostWebMessage(new
             {
                 type = "materials-selected",
+                projectId = _currentProjectId,
                 path = dialog.FolderName,
                 name = Path.GetFileName(dialog.FolderName),
             });
             WriteDesktopLog("materials.authorized", "素材目录授权完成并已回传前端");
             WriteDesktopLog("materials.mapping.ready", "素材媒体Range请求处理器已就绪");
+            await LoadMaterialLibraryAsync();
         }
         catch (Exception error)
         {
@@ -391,6 +408,7 @@ public partial class MainWindow : Window
     /// <returns>工作区数据或空状态发送给前端时结束的任务。</returns>
     private async Task LoadMaterialWorkspaceAsync()
     {
+        await LoadMaterialLibraryAsync();
         if (_bridge is null || _currentProjectId is null)
         {
             PostWebMessage(new
@@ -425,6 +443,120 @@ public partial class MainWindow : Window
         catch (Exception error)
         {
             PostWorkflowFailure(error.Message);
+        }
+    }
+
+    /// <summary>
+    /// 加载全部历史素材目录及文件可用状态并发送给Web界面。
+    /// </summary>
+    /// <returns>素材库加载成功或错误消息发送完成时结束的任务。</returns>
+    private async Task LoadMaterialLibraryAsync()
+    {
+        if (_bridge is null)
+        {
+            return;
+        }
+        try
+        {
+            using var library = await _bridge.InvokeAsync("material_library.list", new { });
+            PostWebMessage(new
+            {
+                type = "material-library-loaded",
+                library = JsonSerializer.Deserialize<object>(library.RootElement.GetRawText()),
+                activeProjectId = _currentProjectId,
+            });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure($"素材库加载失败：{error.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 激活素材库中的一个可用目录，供预览、分析和本次创作使用。
+    /// </summary>
+    /// <param name="message">包含历史项目ID的前端消息。</param>
+    /// <returns>目录激活成功或失败消息发送完成时结束的任务。</returns>
+    private async Task ActivateMaterialFolderAsync(JsonElement message)
+    {
+        if (_bridge is null || _workflowCancellation is not null)
+        {
+            return;
+        }
+        try
+        {
+            var projectId = GetRequiredString(message, "projectId", "缺少素材目录项目ID");
+            using var activated = await _bridge.InvokeAsync(
+                "material_library.activate",
+                new { project_id = projectId });
+            var project = activated.RootElement.GetProperty("project");
+            _currentProjectId = project.GetProperty("id").GetString();
+            _materialsPath = project.GetProperty("materials_dir").GetString();
+            _currentEditId = null;
+            _currentNarrativePlanId = null;
+            _selectedMaterialIds = [];
+            PostWebMessage(new
+            {
+                type = "material-folder-activated",
+                projectId = _currentProjectId,
+                path = _materialsPath,
+                name = Path.GetFileName(_materialsPath),
+            });
+            await LoadMaterialWorkspaceAsync();
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure($"素材目录不可用：{error.Message}");
+        }
+    }
+
+    /// <summary>
+    /// 让用户为丢失的历史素材目录选择新位置，并保留原项目分析记录。
+    /// </summary>
+    /// <param name="message">包含待重新定位项目ID的前端消息。</param>
+    /// <returns>用户取消或重新绑定完成时结束的任务。</returns>
+    private async Task RelinkMaterialFolderAsync(JsonElement message)
+    {
+        if (_bridge is null || _workflowCancellation is not null)
+        {
+            return;
+        }
+        var projectId = GetRequiredString(message, "projectId", "缺少待重新定位项目ID");
+        var dialog = new OpenFolderDialog
+        {
+            Title = "重新定位视频素材文件夹",
+            Multiselect = false,
+        };
+        if (dialog.ShowDialog(this) != true)
+        {
+            return;
+        }
+        try
+        {
+            using var relinked = await _bridge.InvokeAsync(
+                "material_library.relink",
+                new
+                {
+                    project_id = projectId,
+                    materials_dir = dialog.FolderName,
+                    output_dir = _mediaRoot,
+                });
+            _currentProjectId = relinked.RootElement.GetProperty("id").GetString();
+            _materialsPath = relinked.RootElement.GetProperty("materials_dir").GetString();
+            _selectedMaterialIds = [];
+            PostWebMessage(new
+            {
+                type = "material-folder-activated",
+                projectId = _currentProjectId,
+                path = _materialsPath,
+                name = Path.GetFileName(_materialsPath),
+                message = "素材目录已重新定位",
+            });
+            await LoadMaterialWorkspaceAsync();
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure($"重新定位失败：{error.Message}");
         }
     }
 
@@ -675,11 +807,17 @@ public partial class MainWindow : Window
         {
             throw new InvalidOperationException("视频处理服务或素材目录尚未就绪");
         }
-        PostWorkflowStatus(
-            0,
-            "running",
-            "正在创建项目并校验素材目录",
-            context: workflowContext);
+        if (!string.Equals(
+            workflowContext,
+            "library-registration",
+            StringComparison.Ordinal))
+        {
+            PostWorkflowStatus(
+                0,
+                "running",
+                "正在创建项目并校验素材目录",
+                context: workflowContext);
+        }
         using var existing = await _bridge.InvokeAsync(
             "project.find_by_materials",
             new { materials_dir = _materialsPath },
@@ -755,11 +893,14 @@ public partial class MainWindow : Window
         string theme;
         string narrative;
         IReadOnlyList<string> constraints;
+        IReadOnlyList<string> selectedMaterialIds;
         try
         {
             theme = GetOptionalString(message, "theme", "未指定");
             narrative = GetOptionalString(message, "narrative", "故事叙述");
             constraints = GetOptionalStringArray(message, "constraints");
+            selectedMaterialIds = GetOptionalMaterialIdArray(message, "selectedMaterialIds");
+            _selectedMaterialIds = selectedMaterialIds;
         }
         catch (Exception error)
         {
@@ -792,6 +933,9 @@ public partial class MainWindow : Window
                         theme,
                         target_duration_ms = targetDurationMs,
                         narrative,
+                        selected_material_ids = selectedMaterialIds.Count > 0
+                            ? selectedMaterialIds
+                            : null,
                     },
                     cancellationToken);
                 var suggestionRoot = suggestion.RootElement;
@@ -827,6 +971,9 @@ public partial class MainWindow : Window
                     requirement = enrichedRequirement,
                     target_duration_ms = targetDurationMs,
                     max_passage_duration_ms = 15000,
+                    selected_material_ids = selectedMaterialIds.Count > 0
+                        ? selectedMaterialIds
+                        : null,
                 },
                 cancellationToken);
             _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
@@ -1024,6 +1171,9 @@ public partial class MainWindow : Window
                     theme,
                     target_duration_ms = targetDurationMs,
                     narrative,
+                    selected_material_ids = _selectedMaterialIds.Count > 0
+                        ? _selectedMaterialIds
+                        : null,
                 });
             var suggestion = materialSuggestion.RootElement;
             var suggestedTheme = suggestion.GetProperty("themes")[0].GetString() ?? theme;
@@ -1112,6 +1262,9 @@ public partial class MainWindow : Window
                     target_duration_ms = targetDurationMs,
                     max_passage_duration_ms = 15000,
                     previous_plan_id = previousPlanId,
+                    selected_material_ids = _selectedMaterialIds.Count > 0
+                        ? _selectedMaterialIds
+                        : null,
                 },
                 cancellationToken);
             _currentNarrativePlanId = plan.RootElement.GetProperty("id").GetString();
@@ -1668,6 +1821,50 @@ public partial class MainWindow : Window
             if (values.Count > 12)
             {
                 throw new InvalidOperationException("创作约束不能超过12项");
+            }
+        }
+        return values;
+    }
+
+    /// <summary>
+    /// 从前端消息读取去重后的可选素材ID数组。
+    /// </summary>
+    /// <param name="message">前端JSON消息。</param>
+    /// <param name="property">待读取的素材ID数组属性名称。</param>
+    /// <returns>最多5000项的非空素材ID列表。</returns>
+    /// <exception cref="InvalidOperationException">属性不是字符串数组、ID格式非法或数量超限时抛出。</exception>
+    private static IReadOnlyList<string> GetOptionalMaterialIdArray(
+        JsonElement message,
+        string property)
+    {
+        if (!message.TryGetProperty(property, out var element))
+        {
+            return [];
+        }
+        if (element.ValueKind != JsonValueKind.Array)
+        {
+            throw new InvalidOperationException($"{property}必须是字符串数组");
+        }
+        var values = new List<string>();
+        foreach (var item in element.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.String)
+            {
+                throw new InvalidOperationException($"{property}只能包含字符串");
+            }
+            var value = (item.GetString() ?? string.Empty).Trim();
+            if (!value.StartsWith("material_", StringComparison.Ordinal)
+                || value.Length > 96)
+            {
+                throw new InvalidOperationException("素材ID格式不合法");
+            }
+            if (!values.Contains(value, StringComparer.Ordinal))
+            {
+                values.Add(value);
+            }
+            if (values.Count > 5000)
+            {
+                throw new InvalidOperationException("单次创作最多选择5000个素材");
             }
         }
         return values;
