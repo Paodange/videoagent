@@ -1,61 +1,62 @@
-# SuperAgent P0.4 对话式生成与素材工作区设计验收
+# 素材库与素材篮 Design QA
 
-- source visual truth paths:
-  - `C:\Users\liudp\.codex\generated_images\019ff66e-09dc-7382-96c0-593ae16787de\exec-e2a59b4a-3321-48c1-8b48-d04179b081d2.png`
-  - `C:\Users\liudp\.codex\generated_images\019ff66e-09dc-7382-96c0-593ae16787de\exec-28113d34-d7a2-4781-80d0-3bdafea471fb.png`
-- implementation screenshot paths:
-  - `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-agent-page.png`
-  - `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-material-workspace.png`
-- combined full-view comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-comparison.png`
-- focused comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-focused-comparison.png`
-- viewport: 1440 × 1024 CSS px
-- source pixels: 1487 × 1058；比较时统一缩放为 1440 × 1024
-- implementation pixels: 1440 × 1024
-- density normalization: source 使用 Lanczos 缩放到同一 CSS 尺寸；实现截图 deviceScaleFactor 为 1
-- state: 参考图为生成中和已加载素材状态；浏览器实现截图为空状态。只比较两种状态共有的页面骨架、固定区域、层级和控件密度，业务状态与真实数据另外由自动测试覆盖。
+## Evidence
+
+- Source visual truth: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-material-workspace.png`
+- Approved interaction direction: persistent source-folder library, missing-file recovery, and a per-creation material basket.
+- Implementation screenshot: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\material-library-final.png`
+- Focused picker screenshot: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\material-picker-final.png`
+- Combined comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\material-library-comparison.png`
+- Source pixels: 1440 × 1024 at 1×.
+- Implementation pixels and CSS viewport: 1280 × 720 at 1×.
+- State: light theme; persistent library loaded; available folder selected; analyzed videos visible; creation basket drawer tested separately.
+- Normalization: the combined comparison keeps both captures at native scale because the source is the prior product shell and visual-language reference, while the approved information architecture intentionally adds a third folder column.
 
 ## Findings
 
-- 未发现阻塞交付的 P0、P1 或 P2 视觉问题。
-- [P3] 空状态执行卡片比参考生成中卡片更短，消息区留白更大。这是当前状态差异，不影响生成后执行流扩展和底部主操作可见性。
-- [P3] 实现中的固定输入区比参考图略紧凑，并将主题、时长和叙事设置收进“创作设置”，属于减少页面杂乱的确认交互调整。
+No actionable P0, P1, or P2 differences remain.
 
-## Required fidelity surfaces
+- Fonts and typography: the existing system font stack, hierarchy, weights, truncation, and compact desktop density remain consistent with the source shell.
+- Spacing and layout rhythm: sidebar, header, tab bar, list rows, detail panel, and fixed bottom action preserve the established grid and spacing language. Each content region scrolls independently.
+- Colors and visual tokens: the existing SuperAgent blue, neutral borders, green success state, amber changed state, and red missing/error state are used consistently and retain readable contrast.
+- Image quality and assets: the existing logo and Phosphor icon set are retained. Browser preview intentionally shows a native-file notice; WPF renders the real local video player.
+- Copy and content: labels clearly distinguish persistent `素材库`, current creation folder, file availability, analysis state, and `本次创作素材`.
 
-- Fonts and typography: 沿用 Microsoft YaHei UI、Segoe UI 和 PingFang SC 字体栈；标题、正文、状态和辅助文本层级与参考一致，没有关键文字截断。
-- Spacing and layout rhythm: 左侧导航、顶部标题、独立消息滚动区和固定底部输入区分层明确；素材工作区保持顶部页签、左右分栏和固定状态栏。主要间距、圆角和轻阴影与参考一致。
-- Colors and visual tokens: 使用既有 `--blue`、`--blue-weak`、白色表面、浅灰分隔线和绿色成功状态；没有引入不一致的新主题色。
-- Image quality and asset fidelity: 品牌继续使用真实 SuperAgent 标志，UI 图标全部使用既有 Phosphor 图标库；空状态没有伪造素材缩略图。真实素材由 WPF 授权虚拟域名播放。
-- Copy and content: “AI 视频创作 Agent”“打开工作区”“生成视频”“素材工作区”“转录文案”“成片与片段”等核心文案与确认设计一致；未出现排除未分析素材的旧提示。
+## Primary Interactions Tested
 
-## Full-view comparison evidence
+- Open the material picker from AI creation.
+- Switch source folders in the picker.
+- Select all available videos and confirm the basket.
+- Open the material library.
+- Switch between available source folders.
+- Open a missing source folder and verify the relink action.
+- Verify the primary generation and return-to-creation controls remain fixed and visible.
+- Vite production build completed without compilation errors; browser DOM interactions completed without an error overlay or unhandled task failure.
 
-- `p04-comparison.png` 把两张参考图和两张浏览器实现截图放在同一画布中比较。
-- AI 创作页保持参考图的对话优先结构、七阶段执行流和固定输入区；空状态仍完整呈现所有等待阶段。
-- 素材工作区保持参考图的顶部操作、三页签、素材列表/详情左右分栏和底部固定状态栏；空素材状态不会破坏版式。
+## Comparison History
 
-## Focused region comparison evidence
+1. P2: the center video table produced a horizontal scrollbar at the 1280 × 720 QA viewport.
+   - Fix: reduced thumbnail, padding, gap, duration, and status columns while preserving truncation.
+   - Post-fix evidence: `material-library-final.png` has no horizontal scrollbar and keeps the detail panel visible.
+2. P2: the disabled material-picker confirmation button wrapped and clipped `使用这 0 个素材`.
+   - Fix: assigned the primary picker action a 164px minimum width and no-wrap behavior.
+   - Post-fix evidence: `material-picker-final.png` shows the complete label.
 
-- `p04-focused-comparison.png` 放大比较了 AI 创作页固定输入区，以及素材工作区顶部标题、页签、搜索和筛选区域。
-- 主按钮、项目摘要、创作设置入口、页签选中线和顶部操作在 1440 × 1024 下均完整可见，没有重叠或裁切。
+## Focused Region Comparison
 
-## Primary interactions tested
+The picker was captured separately because checkbox states, changed-file disabling, folder switching, and the confirmation action are not readable in the full material-library comparison.
 
-- “打开工作区”可以切换到独立素材工作区。
-- “返回 AI 创作”可以恢复对话页。
-- “创作设置”可以展开主题、任意目标秒数和叙事方式控件。
-- 素材、转录文案、成片与片段页签均可点击；空状态按当前数据正确展示。
-- 固定底部输入区和“生成视频”按钮在 1440 × 1024 视口持续可见。
-- 浏览器控制台 warning/error 为 0。
+## Implementation Checklist
 
-## Comparison history
-
-1. 初次浏览器实现比较未发现需要修复的 P0/P1/P2 差异。
-2. 参考图包含业务数据、浏览器为空状态；因此没有把素材数量、缩略图或执行百分比差异误判为视觉缺陷。
-3. 真实数据链路由 Python 转录校正测试、前端构建和 WPF 构建分别验证。
+- [x] Persistent folder navigation.
+- [x] Available, changed, missing, pending, completed, and failed states.
+- [x] Missing-folder relink affordance.
+- [x] Creation material basket with per-video selection.
+- [x] Fixed primary actions and independent scrolling regions.
+- [x] Responsive desktop grid at the product minimum window size.
 
 ## Follow-up Polish
 
-- 真实桌面生成一次后，可补充同状态的“生成中”和“素材已加载”截图，用于更细的 P3 文本密度和进度条对齐复验。
+- P3: add generated video thumbnails after the backend exposes a stable thumbnail cache.
 
 final result: passed

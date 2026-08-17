@@ -408,6 +408,7 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .material-picker > footer > div { display: flex; gap: 10px; }
 .material-picker > footer button { min-width: 104px; height: 40px; }
 .material-picker > footer .primary { border: 0; border-radius: 8px; color: #fff; background: var(--blue); display: inline-flex; align-items: center; justify-content: center; gap: 6px; font-weight: 700; cursor: pointer; }
+.material-picker > footer .primary { min-width: 164px; white-space: nowrap; }
 .material-picker > footer .primary:disabled { opacity: .42; cursor: not-allowed; }
 
 .material-workspace-page { height: 100vh; min-height: 0; display: grid; grid-template-rows: auto 54px minmax(0, 1fr) 66px; overflow: hidden; background: #fff; }

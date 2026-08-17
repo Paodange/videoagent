@@ -17,3 +17,6 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Keep an independent material analysis action in `素材工作区`; it scans first, reports per-file progress, and refreshes transcripts without starting video generation.
 - Preserve the current SuperAgent blue-and-white visual language and use the confirmed generated mocks as the layout source of truth.
 - Treat creation settings as optional prompt-building shortcuts: never rewrite the user's natural-language requirement automatically; only generate a local requirement draft after an explicit click, and require replace-or-append confirmation when text already exists.
+- Treat `素材库` as a persistent catalog grouped by registered source folders; opening it should immediately show every previously indexed video without forcing a rescan.
+- Keep missing or changed files visible with explicit recovery states, retain their analysis metadata, and offer folder relinking instead of silently deleting records.
+- Treat `本次创作素材` as a temporary basket chosen from one source folder; the confirmed video IDs must constrain AI suggestions and narrative selection, while unanalyzed selected videos are handled automatically during generation.
