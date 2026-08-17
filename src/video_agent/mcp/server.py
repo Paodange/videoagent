@@ -3024,6 +3024,7 @@ def edit_plan_logical(
     max_passage_duration_ms: int = 15000,
     require_model: bool | None = None,
     previous_plan_id: str | None = None,
+    selected_material_ids: list[str] | None = None,
 ) -> dict:
     """根据完整转录生成可确认的AI或规则叙事方案，但不创建剪辑。
 
@@ -3034,6 +3035,7 @@ def edit_plan_logical(
         max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
         require_model: 是否强制使用AI；为空时读取桌面模型策略。
         previous_plan_id: 需要生成不同备选方案时引用的上一版方案ID。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用项目全部视频。
 
     返回:
         包含规划方式、叙事槽位、原文、理由和限制的待确认方案。
@@ -3043,7 +3045,11 @@ def edit_plan_logical(
         OSError: 项目、转录或方案记录无法读写时抛出。
     """
     project, _, _, sentences, passages = _load_logical_context(
-        project_id, requirement, target_duration_ms, max_passage_duration_ms
+        project_id,
+        requirement,
+        target_duration_ms,
+        max_passage_duration_ms,
+        selected_material_ids,
     )
     candidate_fingerprint = _logical_candidate_fingerprint(passages)
     previous_passage_ids: list[str] = []
@@ -3102,6 +3108,7 @@ def edit_plan_logical(
         "planning_method": planning_method,
         "fallback_reason": fallback_reason,
         "previous_plan_id": previous_plan_id,
+        "selected_material_ids": selected_material_ids,
         "variation_index": variation_index,
         "model_call": model_call,
         "candidate_count": len(passages),
@@ -3125,6 +3132,7 @@ def project_suggest_creation(
     theme: str,
     target_duration_ms: int,
     narrative: str,
+    selected_material_ids: list[str] | None = None,
 ) -> dict:
     """基于项目可信逐句转录生成主题、时长和叙事方式建议。
 
@@ -3134,6 +3142,7 @@ def project_suggest_creation(
         theme: 用户当前选择或输入的主题。
         target_duration_ms: 用户当前目标时长，单位毫秒。
         narrative: 用户当前选择或输入的叙事方式。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用项目全部视频。
 
     返回:
         模型生成并通过严格校验的创作建议及参考候选数量。
@@ -3145,7 +3154,7 @@ def project_suggest_creation(
     if not theme.strip() or not narrative.strip():
         raise ValueError("主题和叙事方式不能为空")
     _, _, _, _, passages = _load_logical_context(
-        project_id, requirement, target_duration_ms, 15000
+        project_id, requirement, target_duration_ms, 15000, selected_material_ids
     )
     gateway, denial = _create_model_gateway()
     if gateway is None:
@@ -3225,6 +3234,7 @@ def edit_create_from_logical_plan(plan_id: str) -> dict:
         record.get("requirement", ""),
         record.get("target_duration_ms", 0),
         record.get("max_passage_duration_ms", 0),
+        record.get("selected_material_ids"),
     )
     if record.get("candidate_fingerprint") != _logical_candidate_fingerprint(passages):
         raise ValueError("素材转录在叙事确认前发生变化，请重新生成方案")
@@ -3252,6 +3262,7 @@ def edit_create_logical(
     target_duration_ms: int = 60000,
     max_passage_duration_ms: int = 15000,
     require_model: bool | None = None,
+    selected_material_ids: list[str] | None = None,
 ) -> dict:
     """兼容旧调用，一次完成叙事规划和逻辑口播粗剪创建。
 
@@ -3261,6 +3272,7 @@ def edit_create_logical(
         target_duration_ms: 目标成片时长，单位毫秒。
         max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
         require_model: 是否强制使用AI；为空时读取桌面模型策略。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用项目全部视频。
 
     返回:
         包含视频轨、字幕轨、叙事计划和选择证据的新剪辑记录。
@@ -3270,7 +3282,11 @@ def edit_create_logical(
         OSError: 项目、素材或剪辑记录无法读写时抛出。
     """
     project, materials_dir, material_by_id, sentences, passages = _load_logical_context(
-        project_id, requirement, target_duration_ms, max_passage_duration_ms
+        project_id,
+        requirement,
+        target_duration_ms,
+        max_passage_duration_ms,
+        selected_material_ids,
     )
     plan, planning_method, fallback_reason, _ = _build_logical_plan(
         passages,
@@ -3296,6 +3312,7 @@ def _load_logical_context(
     requirement: str,
     target_duration_ms: int,
     max_passage_duration_ms: int,
+    selected_material_ids: list[str] | None = None,
 ) -> tuple[dict, Path, dict[str, dict], list, list[SpeechPassage]]:
     """加载并校验逻辑口播规划所需的项目、素材、完整句和候选段落。
 
@@ -3304,6 +3321,7 @@ def _load_logical_context(
         requirement: 用户自然语言需求。
         target_duration_ms: 目标成片时长，单位毫秒。
         max_passage_duration_ms: 单个候选段落最大时长，单位毫秒。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用全部视频。
 
     返回:
         项目、素材目录、素材索引、完整句和候选段落。
@@ -3323,6 +3341,25 @@ def _load_logical_context(
         for item in material_index["materials"]
         if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
     }
+    if selected_material_ids is not None:
+        if (
+            not isinstance(selected_material_ids, list)
+            or not selected_material_ids
+            or any(
+                not isinstance(material_id, str) or not material_id
+                for material_id in selected_material_ids
+            )
+        ):
+            raise ValueError("selected_material_ids 必须是非空素材ID数组")
+        selected = set(selected_material_ids)
+        unknown = selected - material_by_id.keys()
+        if unknown:
+            raise ValueError("本次创作选择包含不属于当前项目的素材")
+        material_by_id = {
+            material_id: material
+            for material_id, material in material_by_id.items()
+            if material_id in selected
+        }
     sentences = []
     for material_id, material in material_by_id.items():
         try:

@@ -493,6 +493,60 @@ def test_edit_create_logical_builds_complete_sentence_video_and_subtitles(
     ]
 
 
+def test_edit_create_logical_uses_only_selected_materials(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证素材篮选择会限制叙事候选和最终视频来源。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "exclude.mp4").write_bytes(b"exclude")
+    (materials / "include.mp4").write_bytes(b"include")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create(
+        "选择素材项目", str(materials), str(tmp_path / "output")
+    )
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    indexed = server._read("materials", project["id"])["materials"]
+    for material in indexed:
+        server._write(
+            "material_transcripts",
+            {
+                "id": material["id"],
+                "project_id": project["id"],
+                "material_id": material["id"],
+                "spans": [
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                        "text": f"这是{material['relative_path']}的完整句。",
+                    }
+                ],
+            },
+        )
+    included = next(
+        item for item in indexed if item["relative_path"] == "include.mp4"
+    )
+
+    edit = server.edit_create_logical(
+        project["id"],
+        "只使用选中的素材",
+        selected_material_ids=[included["id"]],
+    )
+
+    video_track = next(
+        track for track in edit["timeline"]["tracks"] if track["type"] == "video"
+    )
+    assert {Path(clip["source"]).name for clip in video_track["clips"]} == {
+        "include.mp4"
+    }
+
+
 def test_edit_create_logical_clamps_small_transcript_end_overrun(
     tmp_path: Path, monkeypatch
 ) -> None:
