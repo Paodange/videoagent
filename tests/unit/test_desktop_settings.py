@@ -7,6 +7,7 @@ from video_agent.desktop_settings import (
     authorize_desktop_workspace,
     complete_desktop_requirements,
     get_desktop_model_settings,
+    parse_desktop_edit_revision,
     parse_desktop_generation_requirement,
     test_desktop_model_settings as check_desktop_model_settings,
     update_desktop_model_settings,
@@ -333,6 +334,72 @@ def test_parse_generation_requirement_uses_saved_model_configuration(
     assert result["model_call"]["operation"] == "generation_requirement_parsing"
     assert captured["defaults"]["target_duration_ms"] == 20000
     assert captured["config"].api_key == "saved-key"
+
+
+def test_parse_edit_revision_uses_saved_model_configuration(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证成片自然语言修改使用已保存模型并返回受控操作。
+
+    参数:
+        tmp_path: pytest提供的临时目录。
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    _write_offline_config(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.apply_desktop_environment", _keep_environment
+    )
+    update_desktop_model_settings(
+        {
+            "mode": "cloud_model",
+            "provider": "custom",
+            "base_url": "https://saved.example/v1",
+            "model": "saved-model",
+            "api_key": "saved-key",
+            "whisper_model": "small",
+            "require_ai_narrative": True,
+        }
+    )
+
+    def fake_parse(gateway, instruction, clips, current) -> dict:
+        """返回固定删除操作并校验传入的修订上下文。
+
+        参数:
+            gateway: 待调用的模型网关。
+            instruction: 用户修改指令。
+            clips: 当前可信片段摘要。
+            current: 当前成片设置。
+
+        返回:
+            固定局部修订结果。
+        """
+        assert gateway._config.api_key == "saved-key"
+        assert instruction == "删掉第二段"
+        assert clips[0]["clip_id"] == "clip-2"
+        assert current["narrative"] == "故事叙述"
+        return {
+            "action": "revise",
+            "summary": "删除第二段",
+            "operations": [{"operation": "delete", "clip_id": "clip-2"}],
+            "revised_requirement": None,
+            "target_duration_ms": None,
+            "narrative": None,
+            "requires_confirmation": False,
+        }
+
+    monkeypatch.setattr(
+        "video_agent.desktop_settings.OpenAICompatibleModelGateway.parse_edit_revision",
+        fake_parse,
+    )
+
+    result = parse_desktop_edit_revision(
+        "删掉第二段",
+        [{"clip_id": "clip-2"}],
+        {"requirement": "招聘视频", "narrative": "故事叙述"},
+    )
+
+    assert result["action"] == "revise"
+    assert result["model_call"]["operation"] == "edit_revision_parsing"
 
 
 @pytest.mark.parametrize(

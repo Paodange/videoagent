@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   applyRequirementDescription,
   buildRequirementDescription,
+  buildRevisionClipContext,
   durationToMilliseconds,
   millisecondsToDurationInput,
   normalizeCreativeConstraints,
@@ -37,8 +38,20 @@ test("keeps one generation action while analysis is handled automatically", () =
   assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, materialSelected: false }), { action: "choose", label: "选择素材" });
   assert.deepEqual(resolvePrimaryWorkflowAction(base), { action: "generate", label: "生成视频" });
   assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, generating: true }), { action: "cancel", label: "停止生成" });
-  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, hasEdit: true }), { action: "regenerate", label: "重新生成视频" });
+  assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, hasEdit: true }), { action: "revise", label: "修改当前成片" });
   assert.deepEqual(resolvePrimaryWorkflowAction({ ...base, stage: 4 }), { action: "import", label: "导入剪映" });
+});
+
+test("builds a redacted clip context for natural-language revision", () => {
+  const context = buildRevisionClipContext({
+    timeline: { tracks: [
+      { type: "video", clips: [{ id: "clip-1", source: "C:\\private\\one.mp4", source_start_ms: 1000, timeline_start_ms: 0, duration_ms: 3000 }] },
+      { type: "subtitle", clips: [{ id: "sub-1", text: "完整句。", timeline_start_ms: 200, duration_ms: 2000 }] },
+    ] },
+  });
+
+  assert.deepEqual(context, [{ clip_id: "clip-1", index: 1, duration_ms: 3000, source_start_ms: 1000, source: "one.mp4", text: "完整句。" }]);
+  assert.doesNotMatch(JSON.stringify(context), /private/);
 });
 
 test("rejects duration outside the supported editing range", () => {

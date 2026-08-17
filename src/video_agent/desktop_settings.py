@@ -267,6 +267,58 @@ def parse_desktop_generation_requirement(
     }
 
 
+def parse_desktop_edit_revision(
+    instruction: str,
+    clips: list[dict[str, Any]],
+    current: dict[str, Any],
+) -> dict[str, Any]:
+    """使用当前文本模型解析生成后的自然语言剪辑修改。
+
+    参数:
+        instruction: 用户针对当前成片提出的自然语言修改。
+        clips: 前端提供的可信片段ID、序号、时长、来源名和字幕摘要。
+        current: 当前成片需求、目标时长和叙事方式。
+
+    返回:
+        通过严格校验的局部修订或整体重规划意图及脱敏调用记录。
+
+    异常:
+        ValueError: 指令、片段上下文或模型配置不合法时抛出。
+        ModelGatewayError: 模型调用或结构化响应校验失败时抛出。
+    """
+    normalized = instruction.strip()
+    if not normalized:
+        raise ValueError("视频修改指令不能为空")
+    if not clips or any(not isinstance(item, dict) for item in clips):
+        raise ValueError("当前成片必须包含可修改的视频片段")
+    if not isinstance(current, dict):
+        raise ValueError("当前成片上下文必须是JSON对象")
+    config = load_desktop_config() or _default_config()
+    if config.mode == "offline" or not config.model_base_url or not config.model:
+        raise ValueError("请先配置并保存可用的文本模型")
+    gateway = OpenAICompatibleModelGateway(
+        ModelGatewayConfig(
+            base_url=config.model_base_url,
+            model=config.model,
+            api_key=config.model_api_key,
+        )
+    )
+    started = monotonic()
+    try:
+        parsed = gateway.parse_edit_revision(normalized, clips, current)
+    except Exception as error:
+        _record_desktop_model_call(
+            "edit_revision_parsing", "failed", config.model, started, error
+        )
+        raise
+    return {
+        **parsed,
+        "model_call": _record_desktop_model_call(
+            "edit_revision_parsing", "succeeded", config.model, started
+        ),
+    }
+
+
 def _record_desktop_model_call(
     operation: str,
     status: str,

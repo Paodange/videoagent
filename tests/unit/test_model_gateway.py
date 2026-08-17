@@ -470,6 +470,93 @@ def test_gateway_parses_generation_requirement(model_server) -> None:
     assert _ModelHandler.received["temperature"] == 0.1
 
 
+def test_gateway_parses_local_edit_revision(model_server) -> None:
+    """验证模型把自然语言修改解析为仅引用可信片段的受控操作。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "action": "revise",
+            "summary": "删除第二段",
+            "operations": [{"operation": "delete", "clip_id": "clip-2"}],
+            "revised_requirement": None,
+            "target_duration_ms": None,
+            "narrative": None,
+            "requires_confirmation": False,
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+    clips = [
+        {"clip_id": "clip-1", "index": 1, "duration_ms": 3000, "source": "a.mp4", "text": "开场"},
+        {"clip_id": "clip-2", "index": 2, "duration_ms": 4000, "source": "b.mp4", "text": "背景"},
+    ]
+
+    result = gateway.parse_edit_revision(
+        "删掉第二段", clips, {"requirement": "招聘视频", "target_duration_ms": 20000}
+    )
+
+    assert result["operations"] == [{"operation": "delete", "clip_id": "clip-2"}]
+    assert _ModelHandler.received["temperature"] == 0.1
+
+
+def test_gateway_parses_edit_replan_with_confirmation(model_server) -> None:
+    """验证更换选段和结构的指令被解析为需要确认的整体重规划。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "action": "replan",
+            "summary": "改成问题—解决结构并更换开场",
+            "operations": [],
+            "revised_requirement": "保留招聘主题，换一个更有冲击力的开场",
+            "target_duration_ms": 25000,
+            "narrative": "问题—解决",
+            "requires_confirmation": True,
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.parse_edit_revision(
+        "压到25秒并换一个开头",
+        [{"clip_id": "clip-1", "index": 1, "duration_ms": 3000, "source": "a.mp4", "text": "开场"}],
+        {"requirement": "招聘视频", "target_duration_ms": 30000},
+    )
+
+    assert result["action"] == "replan"
+    assert result["requires_confirmation"] is True
+
+
+def test_gateway_rejects_edit_revision_with_unknown_clip(model_server) -> None:
+    """验证自然语言修订不能引用模型自行编造的片段ID。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "action": "revise",
+            "summary": "删除未知片段",
+            "operations": [{"operation": "delete", "clip_id": "invented"}],
+            "revised_requirement": None,
+            "target_duration_ms": None,
+            "narrative": None,
+            "requires_confirmation": False,
+        }
+    )
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    with pytest.raises(ModelGatewayError, match="未知片段"):
+        gateway.parse_edit_revision(
+            "删除第二段",
+            [{"clip_id": "clip-1", "index": 1}],
+            {"requirement": "招聘视频"},
+        )
+
+
 @pytest.mark.parametrize(
     "content,message",
     [

@@ -63,6 +63,7 @@ def test_dispatch_exposes_health_and_maps_domain_method() -> None:
     assert "config.update" in health["methods"]
     assert "ai.complete_requirements" in health["methods"]
     assert "ai.parse_generation_requirement" in health["methods"]
+    assert "ai.parse_edit_revision" in health["methods"]
     assert "project.analysis_status" in health["methods"]
     assert "project.transcripts" in health["methods"]
     assert "project.update_transcript" in health["methods"]
@@ -182,6 +183,20 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
         )
         return {"requirement": "已解析"}
 
+    def parse_revision(instruction: str, clips: list[dict], current: dict) -> dict:
+        """记录模拟的成片自然语言修改解析请求。
+
+        参数:
+            instruction: 用户修改指令。
+            clips: 当前可信片段摘要。
+            current: 当前成片设置。
+
+        返回:
+            模拟的局部修订意图。
+        """
+        calls.append(("parse_revision", {"instruction": instruction, "clips": clips, "current": current}))
+        return {"action": "revise"}
+
     monkeypatch.setattr(
         "video_agent.desktop_bridge.get_desktop_model_settings",
         get_settings,
@@ -205,6 +220,10 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
     monkeypatch.setattr(
         "video_agent.desktop_bridge.parse_desktop_generation_requirement",
         parse_requirement,
+    )
+    monkeypatch.setattr(
+        "video_agent.desktop_bridge.parse_desktop_edit_revision",
+        parse_revision,
     )
     bridge = DesktopBridge(_backend())
 
@@ -237,6 +256,14 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
             "narrative": "痛点—价值",
         },
     ) == {"requirement": "已解析"}
+    assert bridge.dispatch(
+        "ai.parse_edit_revision",
+        {
+            "instruction": "删掉第二段",
+            "clips": [{"clip_id": "clip-2"}],
+            "current": {"requirement": "招聘视频"},
+        },
+    ) == {"action": "revise"}
     assert calls == [
         ("update", {"mode": "cloud_model"}),
         ("test", {"mode": "cloud_model"}),
@@ -260,6 +287,14 @@ def test_dispatch_maps_redacted_model_settings(monkeypatch) -> None:
                 "theme": "招聘",
                 "target_duration_ms": 30000,
                 "narrative": "痛点—价值",
+            },
+        ),
+        (
+            "parse_revision",
+            {
+                "instruction": "删掉第二段",
+                "clips": [{"clip_id": "clip-2"}],
+                "current": {"requirement": "招聘视频"},
             },
         ),
     ]

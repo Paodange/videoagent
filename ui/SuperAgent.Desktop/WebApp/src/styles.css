@@ -244,6 +244,7 @@ button:focus-visible, textarea:focus-visible { outline: 3px solid rgba(49, 85, 2
 .requirement-confirmation header small { color: var(--muted); }
 .requirement-confirmation h3 { margin: 13px 0; color: #202941; font-size: 16px; line-height: 1.55; }
 .requirement-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.revision-confirmation .requirement-facts { grid-template-columns: 2fr 1fr 1fr; }
 .requirement-facts span { padding: 9px 10px; border: 1px solid #e0e6f6; border-radius: 8px; background: #fff; color: #27324a; font-size: 12px; overflow-wrap: anywhere; }
 .requirement-facts strong { display: block; margin-bottom: 4px; color: var(--muted); font-size: 10px; }
 .requirement-tags { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 11px; }

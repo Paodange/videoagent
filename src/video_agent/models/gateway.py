@@ -261,6 +261,39 @@ class OpenAICompatibleModelGateway:
         )
         return _validate_parsed_generation_requirement(result)
 
+    def parse_edit_revision(
+        self,
+        instruction: str,
+        clips: list[dict[str, Any]],
+        current: dict[str, Any],
+    ) -> dict:
+        """把生成后的自然语言修改解析为受控操作或整体重规划意图。
+
+        参数:
+            instruction: 用户针对当前成片提出的自然语言修改。
+            clips: 仅含片段ID、序号、时长、来源名和字幕摘要的可信上下文。
+            current: 当前成片需求、目标时长和叙事方式。
+
+        返回:
+            严格校验后的局部修订操作或需要确认的重规划意图。
+
+        异常:
+            ModelGatewayError: 模型调用失败或修订结果违反受控协议时抛出。
+        """
+        result = self._request_json(
+            (
+                "你是视频剪辑Agent的修改指令解析器。只能引用clips中已有clip_id。"
+                "局部删除、移动和按秒缩短使用action=revise及operations；更换片段、改变主题、"
+                "叙事结构、整体时长或要求换一批素材时使用action=replan。仅返回JSON对象，"
+                "顶层必须恰好包含action、summary、operations、revised_requirement、"
+                "target_duration_ms、narrative、requires_confirmation。operations仅允许delete、"
+                "move、trim；replan必须清空operations并要求确认。不得输出路径。"
+            ),
+            {"instruction": instruction, "clips": clips, "current": current},
+            temperature=0.1,
+        )
+        return _validate_edit_revision_intent(result, [item["clip_id"] for item in clips])
+
     def suggest_creation(
         self,
         requirement: str,
@@ -629,6 +662,80 @@ def _validate_parsed_generation_requirement(result: Any) -> dict:
             raise ModelGatewayError(f"{field}必须是最多12项的数组")
         for item in values:
             _validate_short_text(item, field, maximum=160)
+    return result
+
+
+def _validate_edit_revision_intent(result: Any, clip_ids: list[str]) -> dict:
+    """校验模型解析出的局部修订或整体重规划意图。
+
+    参数:
+        result: 已解析的模型JSON对象。
+        clip_ids: 服务端提供给模型的可信片段ID。
+
+    返回:
+        仅引用可信片段且符合确认规则的修订意图。
+
+    异常:
+        ModelGatewayError: 字段、操作、片段引用或确认规则不合法时抛出。
+    """
+    expected = {
+        "action",
+        "summary",
+        "operations",
+        "revised_requirement",
+        "target_duration_ms",
+        "narrative",
+        "requires_confirmation",
+    }
+    if not isinstance(result, dict) or set(result) != expected:
+        raise ModelGatewayError("剪辑修改解析结果顶层字段不符合协议")
+    if result["action"] not in {"revise", "replan"}:
+        raise ModelGatewayError("action必须是revise或replan")
+    _validate_short_text(result["summary"], "summary", maximum=300)
+    operations = result["operations"]
+    if not isinstance(operations, list) or len(operations) > 20:
+        raise ModelGatewayError("operations必须是最多20项的数组")
+    known_ids = set(clip_ids)
+    for operation in operations:
+        if not isinstance(operation, dict):
+            raise ModelGatewayError("剪辑修改操作必须是JSON对象")
+        kind = operation.get("operation")
+        allowed_keys = {
+            "delete": {"operation", "clip_id"},
+            "move": {"operation", "clip_id", "before_clip_id"},
+            "trim": {"operation", "clip_id", "source_start_ms", "duration_ms"},
+        }
+        if kind not in allowed_keys or set(operation) != allowed_keys[kind]:
+            raise ModelGatewayError("剪辑修改操作字段不符合受控协议")
+        if operation.get("clip_id") not in known_ids:
+            raise ModelGatewayError("剪辑修改引用了未知片段ID")
+        if kind == "move":
+            before_id = operation.get("before_clip_id")
+            if before_id is not None and before_id not in known_ids:
+                raise ModelGatewayError("移动操作引用了未知目标片段ID")
+        if kind == "trim":
+            for field in ("source_start_ms", "duration_ms"):
+                value = operation.get(field)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ModelGatewayError(f"{field}必须是非负整数")
+            if operation["duration_ms"] == 0:
+                raise ModelGatewayError("duration_ms必须大于零")
+    requires_confirmation = result["requires_confirmation"]
+    if not isinstance(requires_confirmation, bool):
+        raise ModelGatewayError("requires_confirmation必须是布尔值")
+    if result["action"] == "revise":
+        if not operations or requires_confirmation:
+            raise ModelGatewayError("局部修订必须包含操作且无需整体确认")
+        if any(result[field] is not None for field in ("revised_requirement", "target_duration_ms", "narrative")):
+            raise ModelGatewayError("局部修订不能携带重规划字段")
+    else:
+        if operations or not requires_confirmation:
+            raise ModelGatewayError("整体重规划必须清空操作并等待确认")
+        _validate_short_text(result["revised_requirement"], "revised_requirement", 1000)
+        if result["target_duration_ms"] is not None:
+            _validate_target_duration(result["target_duration_ms"])
+        if result["narrative"] is not None:
+            _validate_short_text(result["narrative"], "narrative", 120)
     return result
 
 

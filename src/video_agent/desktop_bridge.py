@@ -16,6 +16,7 @@ from video_agent.desktop_settings import (
     authorize_desktop_workspace,
     complete_desktop_requirements,
     get_desktop_model_settings,
+    parse_desktop_edit_revision,
     parse_desktop_generation_requirement,
     test_desktop_model_settings,
     update_desktop_model_settings,
@@ -76,6 +77,7 @@ class DesktopBridge:
                     "config.update",
                     "ai.complete_requirements",
                     "ai.parse_generation_requirement",
+                    "ai.parse_edit_revision",
                     "material_library.list",
                     "material_library.activate",
                     "material_library.relink",
@@ -155,6 +157,19 @@ class DesktopBridge:
             return parse_desktop_generation_requirement(
                 requirement, theme, target_duration_ms, narrative
             )
+        if method == "ai.parse_edit_revision":
+            instruction = params.get("instruction")
+            clips = params.get("clips")
+            current = params.get("current")
+            if not isinstance(instruction, str):
+                raise ValueError("instruction必须是字符串")
+            if not isinstance(clips, list) or not all(
+                isinstance(item, dict) for item in clips
+            ):
+                raise ValueError("clips必须是JSON对象数组")
+            if not isinstance(current, dict):
+                raise ValueError("current必须是JSON对象")
+            return parse_desktop_edit_revision(instruction, clips, current)
         if method == "project.find_by_materials":
             materials_dir = params.get("materials_dir")
             if not isinstance(materials_dir, str) or not materials_dir.strip():

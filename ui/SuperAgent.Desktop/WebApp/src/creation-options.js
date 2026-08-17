@@ -44,6 +44,36 @@ export function normalizeCreativeConstraints(values) {
 }
 
 /**
+ * 从当前可信时间线构建可发送给修改模型的脱敏片段上下文。
+ * @param {Record<string, unknown>} edit 后端返回的当前剪辑记录。
+ * @returns {Array<{clip_id: string, index: number, duration_ms: number, source_start_ms: number, source: string, text: string}>} 按成片顺序排列且不含完整路径的片段摘要。
+ */
+export function buildRevisionClipContext(edit) {
+  const tracks = edit?.timeline?.tracks ?? [];
+  const videos = [...(tracks.find((track) => track.type === "video")?.clips ?? [])]
+    .sort((left, right) => left.timeline_start_ms - right.timeline_start_ms);
+  const subtitles = tracks.find((track) => track.type === "subtitle")?.clips ?? [];
+  return videos.map((clip, index) => {
+    const clipEnd = clip.timeline_start_ms + clip.duration_ms;
+    const text = subtitles
+      .filter((subtitle) => subtitle.timeline_start_ms < clipEnd && subtitle.timeline_start_ms + subtitle.duration_ms > clip.timeline_start_ms)
+      .sort((left, right) => left.timeline_start_ms - right.timeline_start_ms)
+      .map((subtitle) => String(subtitle.text ?? "").trim())
+      .filter(Boolean)
+      .join("");
+    const source = String(clip.source ?? "").split(/[\\/]/).pop() || "未知素材";
+    return {
+      clip_id: clip.id,
+      index: index + 1,
+      duration_ms: clip.duration_ms,
+      source_start_ms: clip.source_start_ms,
+      source,
+      text,
+    };
+  });
+}
+
+/**
  * 根据创作快捷选项生成可继续编辑的自然语言需求描述。
  * @param {{theme: string, duration: string | number, narrative: string}} settings 主题、目标秒数和叙事方式。
  * @returns {string} 包含基础剪辑质量约束的本地需求描述。
@@ -98,6 +128,6 @@ export function resolvePrimaryWorkflowAction(state) {
   if (state.generating) return { action: "cancel", label: "停止生成" };
   if (!state.materialSelected) return { action: "choose", label: "选择素材" };
   if (state.stage === 4) return { action: "import", label: "导入剪映" };
-  if (state.hasEdit) return { action: "regenerate", label: "重新生成视频" };
+  if (state.hasEdit) return { action: "revise", label: "修改当前成片" };
   return { action: "generate", label: "生成视频" };
 }

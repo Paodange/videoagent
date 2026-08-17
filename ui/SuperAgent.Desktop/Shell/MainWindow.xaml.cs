@@ -169,6 +169,9 @@ public partial class MainWindow : Window
             case "revise-edit":
                 await ReviseEditAsync(message.RootElement);
                 break;
+            case "revise-edit-natural":
+                await ParseNaturalEditRevisionAsync(message.RootElement);
+                break;
             case "import-jianying":
                 await RunJianyingImportAsync(message.RootElement);
                 break;
@@ -263,6 +266,85 @@ public partial class MainWindow : Window
         finally
         {
             _currentTaskId = null;
+            _workflowCancellation?.Dispose();
+            _workflowCancellation = null;
+        }
+    }
+
+    /// <summary>
+    /// 使用文本模型把用户对当前成片的自然语言修改解析为局部操作或重规划意图。
+    /// </summary>
+    /// <param name="message">包含修改指令、脱敏片段摘要和当前创作设置的前端消息。</param>
+    /// <returns>解析结果、取消或失败消息发送完成时结束的任务。</returns>
+    private async Task ParseNaturalEditRevisionAsync(JsonElement message)
+    {
+        if (_workflowCancellation is not null)
+        {
+            return;
+        }
+        if (_bridge is null || _currentEditId is null)
+        {
+            PostWorkflowFailure("请先生成视频，再用自然语言修改当前成片");
+            return;
+        }
+        try
+        {
+            var instruction = GetRequiredString(message, "instruction", "请输入视频修改要求");
+            if (!message.TryGetProperty("clips", out var clips)
+                || clips.ValueKind != JsonValueKind.Array
+                || clips.GetArrayLength() == 0)
+            {
+                throw new InvalidOperationException("当前成片没有可供AI理解的片段上下文");
+            }
+            if (!message.TryGetProperty("current", out var current)
+                || current.ValueKind != JsonValueKind.Object)
+            {
+                throw new InvalidOperationException("当前成片创作设置不完整");
+            }
+            StartAgentRun();
+            _workflowCancellation = new CancellationTokenSource();
+            var cancellationToken = _workflowCancellation.Token;
+            PostWorkflowStatus(
+                3,
+                "running",
+                "正在理解你对当前成片的修改",
+                phase: "revision");
+            using var parsed = await _bridge.InvokeAsync(
+                "ai.parse_edit_revision",
+                new
+                {
+                    instruction,
+                    clips = JsonSerializer.Deserialize<object>(clips.GetRawText()),
+                    current = JsonSerializer.Deserialize<object>(current.GetRawText()),
+                },
+                cancellationToken);
+            var parsedRoot = parsed.RootElement;
+            var summary = parsedRoot.GetProperty("summary").GetString()
+                ?? "修改意图已解析";
+            PostAgentEvent(
+                "revision",
+                "completed",
+                "修改意图已解析",
+                summary);
+            PostWebMessage(new
+            {
+                type = "edit-revision-intent-ready",
+                editId = _currentEditId,
+                instruction,
+                intent = JsonSerializer.Deserialize<object>(parsedRoot.GetRawText()),
+            });
+        }
+        catch (OperationCanceledException)
+        {
+            PostAgentEvent("revision", "cancelled", "修改任务已停止", "用户取消了修改解析");
+            PostWebMessage(new { type = "workflow-cancelled", message = "已取消视频修改" });
+        }
+        catch (Exception error)
+        {
+            PostWorkflowFailure(error.Message);
+        }
+        finally
+        {
             _workflowCancellation?.Dispose();
             _workflowCancellation = null;
         }
