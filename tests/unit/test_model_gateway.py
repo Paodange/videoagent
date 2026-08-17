@@ -355,6 +355,42 @@ def test_gateway_retries_when_alternative_repeats_previous_selection(
     assert _ModelHandler.received_requests[1]["temperature"] == 0.45
 
 
+def test_gateway_rejects_alternative_with_more_than_half_overlap(model_server) -> None:
+    """验证重新生成不能仅调整上一版片段顺序或替换少量候选。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    repeated = json.dumps(
+        {
+            "slots": [
+                {"role": "hook", "passage_id": "old-2", "reason": "调整顺序"},
+                {"role": "point", "passage_id": "old-1", "reason": "仍用旧观点"},
+            ],
+            "missing_roles": [],
+            "reshoot_suggestions": [],
+        }
+    )
+    _ModelHandler.response_contents = [repeated, repeated, repeated]
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    with pytest.raises(ModelGatewayError, match="重合超过50%"):
+        gateway.plan_narrative(
+            "生成明显不同的备选",
+            3000,
+            [
+                {"id": "old-1", "text": "旧一。", "duration_ms": 1000},
+                {"id": "old-2", "text": "旧二。", "duration_ms": 1000},
+                {"id": "new-1", "text": "新一。", "duration_ms": 1000},
+                {"id": "new-2", "text": "新二。", "duration_ms": 1000},
+            ],
+            previous_passage_ids=["old-1", "old-2"],
+            variation_index=1,
+        )
+
+    assert len(_ModelHandler.received_requests) == 3
+
+
 @pytest.mark.parametrize(
     "content, message",
     [

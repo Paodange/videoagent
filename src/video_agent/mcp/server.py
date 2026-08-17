@@ -65,6 +65,7 @@ from video_agent.editing import (
     search_segments,
     select_materials_with_fallback,
     validate_passage_sequence,
+    validate_source_diversity,
 )
 from video_agent.mcp.jianying_tools import edit_export_jianying
 from video_agent.media.probe import probe_media
@@ -2898,7 +2899,8 @@ def _model_logical_plan(
             "id": item.id,
             "text": item.text,
             "duration_ms": item.duration_ms,
-            "leading_context_dependency": item.leading_context_dependency,
+                "leading_context_dependency": item.leading_context_dependency,
+                "material_id": item.material_id,
         }
         for item in deduplicated.passages
     ]
@@ -2928,6 +2930,7 @@ def _model_logical_plan(
         f"AI选择了 {len(selected)} 个完整句段落，正在检查重复和上下文依赖",
     )
     validate_passage_sequence(selected)
+    validate_source_diversity(selected, list(deduplicated.passages))
     actual_duration_ms = sum(item.duration_ms for item in selected)
     limitations = []
     if actual_duration_ms > target_duration_ms:
@@ -3165,6 +3168,16 @@ def edit_plan_logical(
                 "sentence_count": len(passage.sentence_ids),
             }
         )
+    selected_passage_ids = [item["passage_id"] for item in slots]
+    overlap_count = len(set(selected_passage_ids) & set(previous_passage_ids))
+    overlap_ratio = (
+        overlap_count / len(selected_passage_ids) if selected_passage_ids else 0.0
+    )
+    limitations = list(plan.limitations)
+    if variation_index > 0 and overlap_ratio > 0.5:
+        limitations.append(
+            f"可替换候选不足，与上一版片段重合率为 {overlap_ratio:.0%}"
+        )
     record = {
         "id": f"narrative_{uuid4().hex}",
         "project_id": project["id"],
@@ -3178,13 +3191,16 @@ def edit_plan_logical(
         "previous_plan_id": previous_plan_id,
         "selected_material_ids": selected_material_ids,
         "variation_index": variation_index,
+        "previous_passage_ids": previous_passage_ids,
+        "overlap_count": overlap_count,
+        "overlap_ratio": overlap_ratio,
         "model_call": model_call,
         "candidate_count": len(passages),
         "sentence_count": len(sentences),
         "slots": slots,
         "missing_roles": [item.value for item in plan.missing_roles],
         "reshoot_suggestions": list(plan.reshoot_suggestions),
-        "limitations": list(plan.limitations),
+        "limitations": limitations,
         "logical_plan": plan.model_dump(mode="json"),
         "candidate_fingerprint": candidate_fingerprint,
         "created_at": _now(),
@@ -3523,7 +3539,10 @@ def _build_logical_plan(
                     f"AI叙事规划失败，已禁止规则降级: {_safe_error_message(error)}"
                 ) from error
             plan = build_deterministic_narrative_plan(
-                passages, requirement.strip(), target_duration_ms
+                passages,
+                requirement.strip(),
+                target_duration_ms,
+                previous_passage_ids,
             )
             planning_method = "deterministic_fallback"
             fallback_reason = f"{type(error).__name__}: {_safe_error_message(error)}"
@@ -3539,7 +3558,10 @@ def _build_logical_plan(
         if ai_required:
             raise ValueError(f"AI叙事规划不可用: {model_denial or '模型网关未配置'}")
         plan = build_deterministic_narrative_plan(
-            passages, requirement.strip(), target_duration_ms
+            passages,
+            requirement.strip(),
+            target_duration_ms,
+            previous_passage_ids,
         )
         planning_method = "deterministic_fallback"
         fallback_reason = model_denial or "模型网关未配置"

@@ -9,6 +9,7 @@ from video_agent.editing.narrative import (
     build_deterministic_narrative_plan,
     deduplicate_passages,
     validate_passage_sequence,
+    validate_source_diversity,
 )
 from video_agent.editing.revision import (
     EditRevisionOperation,
@@ -52,4 +53,5 @@ __all__ = [
     "select_materials_semantically",
     "select_materials_with_fallback",
     "validate_passage_sequence",
+    "validate_source_diversity",
 ]

@@ -8,6 +8,7 @@ from video_agent.editing import (
     build_deterministic_narrative_plan,
     deduplicate_passages,
     validate_passage_sequence,
+    validate_source_diversity,
 )
 
 
@@ -70,6 +71,17 @@ def test_deduplicate_passages_keeps_related_but_distinct_evidence() -> None:
     assert result.groups == ()
 
 
+def test_deduplicate_passages_merges_highly_similar_rephrasing() -> None:
+    """验证只有少量语气词差异的近似复述不会同时进入候选。"""
+    first = _passage("first", "我们团队为每位新人提供完整成长路径。", 0, confidence=0.7)
+    better = _passage("better", "我们团队会为每位新人提供完整的成长路径。", 2000, confidence=0.95)
+
+    result = deduplicate_passages([first, better])
+
+    assert [item.id for item in result.passages] == ["better"]
+    assert result.groups[0].duplicate_passage_ids == ("first",)
+
+
 def test_validate_sequence_rejects_leading_dependency() -> None:
     """验证悬空承接句不能成为全片第一个候选。
 
@@ -93,6 +105,22 @@ def test_validate_sequence_rejects_reused_sentence() -> None:
 
     with pytest.raises(ValueError, match="重复使用"):
         validate_passage_sequence(passages)
+
+
+def test_validate_source_diversity_rejects_single_source_monopoly() -> None:
+    """验证存在其他素材来源时，较长方案不能全部选自同一视频。
+
+    异常:
+        ValueError: 四个已选槽位全部来自同一素材时抛出。
+    """
+    selected = [
+        _passage(f"one-{index}", f"来源一观点{index}。", index * 1000)
+        for index in range(4)
+    ]
+    available = [*selected, _passage("other", "来源二也有可用观点。", 0, material_id="material-2")]
+
+    with pytest.raises(ValueError, match="来源多样性"):
+        validate_source_diversity(selected, available)
 
 
 def test_deterministic_plan_uses_complete_non_duplicate_passages() -> None:
@@ -131,3 +159,22 @@ def test_deterministic_plan_reports_missing_structure() -> None:
     assert plan.missing_roles == (NarrativeRole.POINT, NarrativeRole.CONCLUSION)
     assert plan.reshoot_suggestions
     assert "素材不足" in plan.limitations[0]
+
+
+def test_deterministic_alternative_prefers_unused_passages() -> None:
+    """验证规则备选方案在候选充足时优先避开上一版片段。"""
+    passages = [
+        _passage("old-1", "上一版开场。", 0),
+        _passage("old-2", "上一版观点。", 1000),
+        _passage("new-1", "新版开场。", 2000, material_id="material-2"),
+        _passage("new-2", "新版观点。", 3000, material_id="material-2"),
+    ]
+
+    plan = build_deterministic_narrative_plan(
+        passages,
+        requirement="生成不同版本",
+        target_duration_ms=2000,
+        previous_passage_ids=["old-1", "old-2"],
+    )
+
+    assert [slot.passage_id for slot in plan.slots] == ["new-1", "new-2"]

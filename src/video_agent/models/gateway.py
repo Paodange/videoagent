@@ -155,11 +155,11 @@ class OpenAICompatibleModelGateway:
             "missing_roles、reshoot_suggestions。slots 每项只能包含 role、passage_id、"
             "reason；role 只能是 hook、background、point、explanation、example、"
             "conclusion、call_to_action。同一候选最多选择一次。variation_index大于零时，"
-            "在不损害完整性和逻辑性的前提下，优先采用不同于previous_passage_ids的候选"
-            "和叙事组合；素材不足时允许复用必要候选。"
+            "至少一半槽位必须使用previous_passage_ids之外的新候选。候选含material_id时，"
+            "在不损害逻辑性的前提下避免单一素材承担全部槽位。"
         )
         has_unused_candidates = bool(set(candidate_ids) - set(previous))
-        attempts = 2 if variation_index > 0 and has_unused_candidates else 1
+        attempts = 3 if variation_index > 0 and has_unused_candidates else 1
         for attempt in range(attempts):
             request_content = {
                 "requirement": requirement,
@@ -169,7 +169,7 @@ class OpenAICompatibleModelGateway:
                 "variation_index": variation_index,
             }
             if attempt > 0:
-                request_content["retry_reason"] = "上一响应与上一版候选顺序完全相同，必须更换至少一个候选"
+                request_content["retry_reason"] = "上一响应与上一版重合超过50%，必须更换更多候选"
             request_json = (
                 self._request_json_stream(
                     system_content,
@@ -189,9 +189,14 @@ class OpenAICompatibleModelGateway:
                 candidate_ids,
             )
             selected_ids = [item["passage_id"] for item in result["slots"]]
-            if attempts == 1 or selected_ids != previous:
+            overlap = len(set(selected_ids) & set(previous))
+            allowed_overlap = len(selected_ids) // 2
+            enough_unused = len(set(candidate_ids) - set(previous)) >= (
+                len(selected_ids) - allowed_overlap
+            )
+            if attempts == 1 or not enough_unused or overlap <= allowed_overlap:
                 return result
-        raise ModelGatewayError("模型连续返回与上一版相同的候选顺序，未生成有效备选方案")
+        raise ModelGatewayError("模型连续返回与上一版重合超过50%的候选，未生成有效备选方案")
 
     def complete_requirements(
         self,
