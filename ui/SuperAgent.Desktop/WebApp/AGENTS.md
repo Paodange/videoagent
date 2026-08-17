@@ -20,3 +20,7 @@ Build app UI in `src/`. Keep `.openai/hosting.json`, `worker/index.js`, `scripts
 - Treat `素材库` as a persistent catalog grouped by registered source folders; opening it should immediately show every previously indexed video without forcing a rescan.
 - Keep missing or changed files visible with explicit recovery states, retain their analysis metadata, and offer folder relinking instead of silently deleting records.
 - Treat `本次创作素材` as a temporary basket chosen from one source folder; the confirmed video IDs must constrain AI suggestions and narrative selection, while unanalyzed selected videos are handled automatically during generation.
+- Parse the user's natural-language request with the configured text model and show an inline structured confirmation card before generation; never silently apply inferred fields.
+- Keep Agent feedback append-only for the active run and stream safe stage, progress, candidate, deduplication, validation, and draft events without exposing private chain-of-thought.
+- After a cut is generated, reuse the fixed conversation composer for natural-language revisions; apply trusted local clip edits directly and confirm structural replans inline before replacing the current cut.
+- Treat an alternative narrative as meaningfully different only when its selected passage set changes; when enough unused candidates exist, keep overlap with the previous plan at or below 50%, otherwise disclose the reuse ratio.

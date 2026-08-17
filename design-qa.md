@@ -1,62 +1,56 @@
-# 素材库与素材篮 Design QA
+# Agent 对话创作 Design QA
 
 ## Evidence
 
-- Source visual truth: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-material-workspace.png`
-- Approved interaction direction: persistent source-folder library, missing-file recovery, and a per-creation material basket.
-- Implementation screenshot: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\material-library-final.png`
-- Focused picker screenshot: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\material-picker-final.png`
-- Combined comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\material-library-comparison.png`
+- Source visual truth: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\p04-agent-page.png`
+- Implementation screenshot: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\agent-interaction-final.png`
+- Combined comparison: `C:\Project\SuperAgent\ui\SuperAgent.Desktop\WebApp\qa\agent-interaction-comparison.png`
 - Source pixels: 1440 × 1024 at 1×.
 - Implementation pixels and CSS viewport: 1280 × 720 at 1×.
-- State: light theme; persistent library loaded; available folder selected; analyzed videos visible; creation basket drawer tested separately.
-- Normalization: the combined comparison keeps both captures at native scale because the source is the prior product shell and visual-language reference, while the approved information architecture intentionally adds a third folder column.
+- State: light theme; AI creation initial state; model not configured; no active Agent run.
+- Normalization: both images were normalized to 720px height in the combined comparison. The implementation was also inspected at its native 1280 × 720 product minimum viewport.
 
 ## Findings
 
 No actionable P0, P1, or P2 differences remain.
 
-- Fonts and typography: the existing system font stack, hierarchy, weights, truncation, and compact desktop density remain consistent with the source shell.
-- Spacing and layout rhythm: sidebar, header, tab bar, list rows, detail panel, and fixed bottom action preserve the established grid and spacing language. Each content region scrolls independently.
-- Colors and visual tokens: the existing SuperAgent blue, neutral borders, green success state, amber changed state, and red missing/error state are used consistently and retain readable contrast.
-- Image quality and assets: the existing logo and Phosphor icon set are retained. Browser preview intentionally shows a native-file notice; WPF renders the real local video player.
-- Copy and content: labels clearly distinguish persistent `素材库`, current creation folder, file availability, analysis state, and `本次创作素材`.
+- Fonts and typography: the existing system font stack, weights, hierarchy, wrapping, truncation, and compact desktop density remain consistent with the approved shell.
+- Spacing and layout rhythm: navigation, title bar, message region, execution card, and composer preserve the established grid. The document remains exactly one viewport high (`scrollHeight = innerHeight = 720`); the message region scrolls independently and the primary action remains visible when creation settings expand.
+- Colors and visual tokens: the established SuperAgent blue, neutral borders, muted copy, success green, warning amber, and failure red remain mapped to semantic states with readable contrast.
+- Image quality and assets: the existing SuperAgent logo and Phosphor icon library are retained; no placeholder imagery, emoji, handcrafted SVG, or CSS-drawn replacement was introduced.
+- Copy and content: labels distinguish requirement understanding, material analysis, narrative planning, complete-sentence selection, preview creation, and post-generation revision. Safe event copy reports execution evidence without exposing private model reasoning.
 
 ## Primary Interactions Tested
 
-- Open the material picker from AI creation.
-- Switch source folders in the picker.
-- Select all available videos and confirm the basket.
-- Open the material library.
-- Switch between available source folders.
-- Open a missing source folder and verify the relink action.
-- Verify the primary generation and return-to-creation controls remain fixed and visible.
-- Vite production build completed without compilation errors; browser DOM interactions completed without an error overlay or unhandled task failure.
+- Open the AI creation page at 1280 × 720.
+- Expand creation settings and verify the fixed `生成视频` action remains visible.
+- Verify the document does not gain a body-level scrollbar when settings expand.
+- Verify the requirement composer, material picker, smart completion state, model settings entry, and material library entry are present and reachable.
+- Verify the browser console contains no warnings or errors.
+- Verify requirement confirmation, Agent event rendering, natural-language revision payload redaction, and fixed composer state through the Web unit suite.
 
 ## Comparison History
 
-1. P2: the center video table produced a horizontal scrollbar at the 1280 × 720 QA viewport.
-   - Fix: reduced thumbnail, padding, gap, duration, and status columns while preserving truncation.
-   - Post-fix evidence: `material-library-final.png` has no horizontal scrollbar and keeps the detail panel visible.
-2. P2: the disabled material-picker confirmation button wrapped and clipped `使用这 0 个素材`.
-   - Fix: assigned the primary picker action a 164px minimum width and no-wrap behavior.
-   - Post-fix evidence: `material-picker-final.png` shows the complete label.
+1. The approved source used `素材工作区`; the implementation intentionally uses `素材库` after the separately approved persistent-library redesign. This is an accepted information-architecture change, not visual drift.
+2. The implementation adds a compact `根据设置生成描述` affordance and explicit `理解需求` stage. Both reuse existing button and progress-row anatomy and do not displace the fixed primary action.
+
+No P0/P1/P2 visual fix iteration was required in this pass.
 
 ## Focused Region Comparison
 
-The picker was captured separately because checkbox states, changed-file disabling, folder switching, and the confirmation action are not readable in the full material-library comparison.
+A separate focused crop was not required because the complete composer, progress labels, button states, typography, and spacing are readable at the native 1280 × 720 capture. Structured requirement and revision-confirmation state behavior is covered by component/unit tests; it does not alter the established card or modal visual language.
 
 ## Implementation Checklist
 
-- [x] Persistent folder navigation.
-- [x] Available, changed, missing, pending, completed, and failed states.
-- [x] Missing-folder relink affordance.
-- [x] Creation material basket with per-video selection.
-- [x] Fixed primary actions and independent scrolling regions.
-- [x] Responsive desktop grid at the product minimum window size.
+- [x] Structured natural-language requirement confirmation before generation.
+- [x] Append-only safe Agent events for material analysis, narrative planning, selection, and draft creation.
+- [x] Fixed composer and primary action with independently scrolling conversation content.
+- [x] Natural-language local edit and confirmed structural replan after generation.
+- [x] Alternative-plan overlap disclosure and candidate diversity validation.
+- [x] Browser build, unit, Sites-worker, Python, and WPF host regression suites.
 
 ## Follow-up Polish
 
-- P3: add generated video thumbnails after the backend exposes a stable thumbnail cache.
+- P3: add an explicit non-production visual fixture for requirement-confirmation and post-generation revision cards if those states need future screenshot-based pixel regression.
 
 final result: passed
