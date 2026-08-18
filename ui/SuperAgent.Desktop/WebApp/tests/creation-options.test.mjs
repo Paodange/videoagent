@@ -10,6 +10,7 @@ import {
   millisecondsToDurationInput,
   normalizeCreativeConstraints,
   resolvePrimaryWorkflowAction,
+  upsertAgentEvent,
 } from "../src/creation-options.js";
 
 test("builds an editable requirement from creation shortcuts", () => {
@@ -74,4 +75,12 @@ test("keeps a running Agent event timer moving between host events", () => {
 
   assert.equal(getLiveAgentEventElapsedMs(event, Date.parse("2026-08-17T12:00:03.000Z"), true), 7000);
   assert.equal(getLiveAgentEventElapsedMs(event, Date.parse("2026-08-17T12:00:03.000Z"), false), 4000);
+});
+
+test("updates streamed Agent content without adding duplicate rows", () => {
+  const first = { eventId: "run-response", detail: "正在生成", status: "running" };
+  const completed = { eventId: "run-response", detail: "完整回复", status: "completed" };
+
+  assert.deepEqual(upsertAgentEvent([first], completed), [completed]);
+  assert.deepEqual(upsertAgentEvent([first], { eventId: "run-next" }), [first, { eventId: "run-next" }]);
 });

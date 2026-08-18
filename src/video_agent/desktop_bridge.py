@@ -89,12 +89,18 @@ class DesktopBridge:
             )
         )
 
-    def dispatch(self, method: str, params: dict[str, Any]) -> dict:
+    def dispatch(
+        self,
+        method: str,
+        params: dict[str, Any],
+        progress_callback: Callable[[dict], None] | None = None,
+    ) -> dict:
         """执行一个已经通过协议层校验的桌面请求。
 
         参数:
             method: 桌面协议方法名。
             params: 传给领域工具的业务参数。
+            progress_callback: 可选的同请求增量事件接收函数。
 
         返回:
             可JSON序列化的领域结果。
@@ -154,6 +160,14 @@ class DesktopBridge:
                 target_duration_ms, int
             ):
                 raise ValueError("target_duration_ms 必须是整数")
+            if progress_callback is not None:
+                return parse_desktop_generation_requirement(
+                    requirement,
+                    theme,
+                    target_duration_ms,
+                    narrative,
+                    progress_callback=progress_callback,
+                )
             return parse_desktop_generation_requirement(
                 requirement, theme, target_duration_ms, narrative
             )
@@ -515,7 +529,7 @@ class DesktopBridge:
                 else nullcontext()
             )
             with scope:
-                result = self.dispatch(method, params)
+                result = self.dispatch(method, params, progress_callback)
             return {"id": request_id, "ok": True, "result": result}
         except Exception as error:
             message = (

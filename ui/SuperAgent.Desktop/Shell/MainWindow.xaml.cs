@@ -1344,7 +1344,9 @@ public partial class MainWindow : Window
                     theme,
                     target_duration_ms = targetDurationMs,
                     narrative,
-                });
+                },
+                CancellationToken.None,
+                HandleBridgeAgentProgress);
             PostAgentEvent(
                 "requirement",
                 "completed",
@@ -2169,7 +2171,13 @@ public partial class MainWindow : Window
         var detail = progress.TryGetProperty("detail", out var detailElement)
             ? detailElement.GetString() ?? title
             : title;
-        PostAgentEvent(phase, "running", title, detail);
+        var status = progress.TryGetProperty("status", out var statusElement)
+            ? statusElement.GetString() ?? "running"
+            : "running";
+        var eventKey = progress.TryGetProperty("event_id", out var eventElement)
+            ? eventElement.GetString()
+            : null;
+        PostAgentEvent(phase, status, title, detail, eventKey: eventKey);
     }
 
     /// <summary>
@@ -2182,6 +2190,7 @@ public partial class MainWindow : Window
     /// <param name="progress">可选的阶段百分比。</param>
     /// <param name="current">可选的当前素材序号。</param>
     /// <param name="total">可选的素材总数。</param>
+    /// <param name="eventKey">可选的稳定事件键，用于把同一条流式回复更新到原位置。</param>
     private void PostAgentEvent(
         string phase,
         string status,
@@ -2189,7 +2198,8 @@ public partial class MainWindow : Window
         string detail,
         int? progress = null,
         int? current = null,
-        int? total = null)
+        int? total = null,
+        string? eventKey = null)
     {
         EnsureAgentRun();
         var sequence = Interlocked.Increment(ref _agentEventSequence);
@@ -2197,7 +2207,9 @@ public partial class MainWindow : Window
         {
             type = "agent-event",
             runId = _agentRunId,
-            eventId = $"{_agentRunId}-{sequence}",
+            eventId = string.IsNullOrWhiteSpace(eventKey)
+                ? $"{_agentRunId}-{sequence}"
+                : $"{_agentRunId}-{eventKey}",
             phase,
             status,
             title,

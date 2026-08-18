@@ -268,6 +268,7 @@ def test_gateway_streams_safe_narrative_progress(model_server) -> None:
     """
     _ModelHandler.response_content = json.dumps(
         {
+            "summary": "先提出问题，再用可信素材给出结论。",
             "slots": [
                 {"role": "hook", "passage_id": "passage-1", "reason": "提出问题"}
             ],
@@ -289,7 +290,9 @@ def test_gateway_streams_safe_narrative_progress(model_server) -> None:
     assert _ModelHandler.received["stream"] is True
     assert events
     assert events[-1]["phase"] == "narrative"
-    assert "流式分块" in events[-1]["detail"]
+    assert events[-1]["status"] == "completed"
+    assert events[-1]["detail"] == "先提出问题，再用可信素材给出结论。"
+    assert any(event["title"] == "AI正在回复" for event in events)
 
 
 def test_gateway_reports_safe_progress_for_deepseek_reasoning_chunks(model_server) -> None:
@@ -320,7 +323,10 @@ def test_gateway_reports_safe_progress_for_deepseek_reasoning_chunks(model_serve
 
     assert result["slots"][0]["passage_id"] == "passage-1"
     assert events
-    assert events[0]["detail"].startswith("模型已返回 1 个流式分块")
+    assert any(
+        event["detail"].startswith("模型已返回 1 个流式分块")
+        for event in events
+    )
     assert all("正在分析候选" not in event["detail"] for event in events)
 
 
@@ -552,6 +558,41 @@ def test_gateway_parses_generation_requirement(model_server) -> None:
     user_content = json.loads(_ModelHandler.received["messages"][1]["content"])
     assert user_content["requirement"] == "剪一个招聘视频"
     assert _ModelHandler.received["temperature"] == 0.1
+
+
+def test_gateway_streams_visible_generation_requirement(model_server) -> None:
+    """验证需求解析把用户可读requirement字段增量发送到桌面端。
+
+    参数:
+        model_server: 本地假模型服务基础URL。
+    """
+    _ModelHandler.response_content = json.dumps(
+        {
+            "requirement": "制作30秒招聘视频，先讲痛点再讲岗位价值",
+            "theme": "招聘",
+            "target_duration_ms": 30000,
+            "narrative": "痛点—价值",
+            "audience": "求职者",
+            "key_points": ["招聘痛点", "岗位价值"],
+            "constraints": ["保留完整句"],
+            "exclusions": [],
+            "assumptions": [],
+        }
+    )
+    events = []
+    gateway = OpenAICompatibleModelGateway(ModelGatewayConfig(model_server, "fake-model"))
+
+    result = gateway.parse_generation_requirement(
+        "剪一个招聘视频",
+        {"theme": "招聘", "target_duration_ms": 20000, "narrative": "故事叙述"},
+        progress_callback=events.append,
+    )
+
+    assert result["target_duration_ms"] == 30000
+    response_events = [event for event in events if event["event_id"] == "requirement-response"]
+    assert len(response_events) > 1
+    assert response_events[-1]["status"] == "completed"
+    assert response_events[-1]["detail"] == result["requirement"]
 
 
 def test_gateway_parses_local_edit_revision(model_server) -> None:

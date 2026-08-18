@@ -146,3 +146,15 @@ export function getLiveAgentEventElapsedMs(event, now, generating) {
   if (!Number.isFinite(createdAt)) return base;
   return base + Math.max(0, now - createdAt);
 }
+
+/**
+ * 追加新Agent事件，或用同一事件ID的最新流式内容替换旧内容。
+ * @param {Array<Record<string, unknown>>} events 当前按时间排列的Agent事件。
+ * @param {Record<string, unknown>} incoming 宿主新到达的完整或增量事件。
+ * @returns {Array<Record<string, unknown>>} 保持原位置且包含最新内容的事件列表。
+ */
+export function upsertAgentEvent(events, incoming) {
+  const index = events.findIndex((item) => item.eventId === incoming.eventId);
+  if (index < 0) return [...events, incoming];
+  return events.map((item, itemIndex) => itemIndex === index ? incoming : item);
+}

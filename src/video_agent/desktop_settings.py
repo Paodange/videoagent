@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from datetime import UTC, datetime
 from time import monotonic
@@ -215,6 +216,7 @@ def parse_desktop_generation_requirement(
     theme: str,
     target_duration_ms: int,
     narrative: str,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """使用当前文本模型解析用户的视频生成需求。
 
@@ -223,6 +225,7 @@ def parse_desktop_generation_requirement(
         theme: 创作设置提供的默认主题。
         target_duration_ms: 创作设置提供的默认目标时长，单位毫秒。
         narrative: 创作设置提供的默认叙事方式。
+        progress_callback: 可选的安全模型流式回复接收函数。
 
     返回:
         模型解析并通过严格校验的结构化需求及脱敏调用记录。
@@ -253,7 +256,13 @@ def parse_desktop_generation_requirement(
     )
     started = monotonic()
     try:
-        parsed = gateway.parse_generation_requirement(normalized, defaults)
+        parsed = (
+            gateway.parse_generation_requirement(
+                normalized, defaults, progress_callback=progress_callback
+            )
+            if progress_callback is not None
+            else gateway.parse_generation_requirement(normalized, defaults)
+        )
     except Exception as error:
         _record_desktop_model_call(
             "generation_requirement_parsing", "failed", config.model, started, error

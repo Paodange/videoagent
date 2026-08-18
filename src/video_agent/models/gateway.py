@@ -152,8 +152,9 @@ class OpenAICompatibleModelGateway:
             raise ValueError("previous_passage_ids 包含未知候选ID")
         system_content = (
             "你是普通话口播叙事规划器。只能选择用户消息中已有的候选 ID，"
-            "不得返回或改写台词。仅返回 JSON 对象，顶层必须恰好包含 slots、"
-            "missing_roles、reshoot_suggestions。slots 每项只能包含 role、passage_id、"
+            "不得返回或改写台词。仅返回 JSON 对象，先输出面向用户的summary字段，"
+            "再输出slots、missing_roles、reshoot_suggestions。summary用一到三句话说明"
+            "叙事组织思路，不得包含思维链。slots 每项只能包含 role、passage_id、"
             "reason；role 只能是 hook、background、point、explanation、example、"
             "conclusion、call_to_action。同一候选最多选择一次。variation_index大于零时，"
             "至少一半槽位必须使用previous_passage_ids之外的新候选。候选含material_id时，"
@@ -177,6 +178,8 @@ class OpenAICompatibleModelGateway:
                     request_content,
                     temperature=0.25 + attempt * 0.2,
                     progress_callback=progress_callback,
+                    phase="narrative",
+                    visible_field="summary",
                 )
                 if progress_callback is not None
                 else self._request_json(
@@ -240,12 +243,14 @@ class OpenAICompatibleModelGateway:
         self,
         requirement: str,
         defaults: dict[str, Any],
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict:
         """把用户的自然语言生成需求解析为可确认的结构化创作要求。
 
         参数:
             requirement: 用户输入的原始视频生成需求。
             defaults: 界面快捷设置提供的主题、目标时长和叙事方式默认值。
+            progress_callback: 可选的安全模型流式回复接收函数。
 
         返回:
             严格校验后的需求、主题、时长、叙事、受众、重点、约束、排除项和假设。
@@ -253,17 +258,27 @@ class OpenAICompatibleModelGateway:
         异常:
             ModelGatewayError: 模型调用失败或结果结构不符合协议时抛出。
         """
-        result = self._request_json(
-            (
+        system_content = (
                 "你是视频创作Agent的需求解析器。优先理解用户自然语言中的明确要求，"
                 "没有明确提供的字段可参考defaults给出保守值，并把所有推断写入assumptions。"
                 "不得假设素材中存在用户没有提供的具体人物、场景或事实。仅返回JSON对象，"
-                "顶层必须恰好包含requirement、theme、target_duration_ms、narrative、audience、"
+                "必须先输出面向用户、可独立阅读的requirement字段，再输出theme、"
+                "target_duration_ms、narrative、audience、"
                 "key_points、constraints、exclusions、assumptions。后五个复数字段必须是简短"
                 "字符串数组，audience必须是简短字符串。"
-            ),
-            {"requirement": requirement, "defaults": defaults},
-            temperature=0.1,
+        )
+        user_content = {"requirement": requirement, "defaults": defaults}
+        result = (
+            self._request_json_stream(
+                system_content,
+                user_content,
+                temperature=0.1,
+                progress_callback=progress_callback,
+                phase="requirement",
+                visible_field="requirement",
+            )
+            if progress_callback is not None
+            else self._request_json(system_content, user_content, temperature=0.1)
         )
         return _validate_parsed_generation_requirement(result)
 
@@ -414,6 +429,8 @@ class OpenAICompatibleModelGateway:
         user_content: dict,
         temperature: float,
         progress_callback: Callable[[dict[str, Any]], None],
+        phase: str = "narrative",
+        visible_field: str | None = None,
     ) -> dict:
         """通过SSE增量接收结构化模型响应并报告安全进度。
 
@@ -422,6 +439,8 @@ class OpenAICompatibleModelGateway:
             user_content: 可安全发送给模型的结构化用户消息。
             temperature: 零到一之间的模型采样温度。
             progress_callback: 接收阶段、标题和安全摘要的进度函数。
+            phase: requirement、narrative或revision等用户可见阶段。
+            visible_field: 允许从结构化正文中增量展示的用户可读字符串字段。
 
         返回:
             合并全部增量后解析得到的JSON对象。
@@ -460,8 +479,19 @@ class OpenAICompatibleModelGateway:
         received_chunks = 0
         last_reported_size = 0
         last_reported_at = monotonic()
+        last_visible_text = ""
+        thinking_completed = False
         try:
             with urlopen(request, timeout=self._config.timeout_seconds) as response:
+                progress_callback(
+                    {
+                        "phase": phase,
+                        "event_id": f"{phase}-thinking",
+                        "status": "running",
+                        "title": "AI正在思考",
+                        "detail": "模型连接已建立，正在生成回复",
+                    }
+                )
                 for raw_line in response:
                     line = raw_line.decode("utf-8").strip()
                     if not line.startswith("data:"):
@@ -479,6 +509,32 @@ class OpenAICompatibleModelGateway:
                     parts.append(delta)
                     received_size += len(delta)
                     now = monotonic()
+                    if delta and not thinking_completed:
+                        thinking_completed = True
+                        progress_callback(
+                            {
+                                "phase": phase,
+                                "event_id": f"{phase}-thinking",
+                                "status": "completed",
+                                "title": "AI已完成思考",
+                                "detail": "正在输出可确认的结构化回复",
+                            }
+                        )
+                    if visible_field:
+                        visible_text = _extract_partial_json_string(
+                            "".join(parts), visible_field
+                        )
+                        if visible_text and visible_text != last_visible_text:
+                            last_visible_text = visible_text
+                            progress_callback(
+                                {
+                                    "phase": phase,
+                                    "event_id": f"{phase}-response",
+                                    "status": "running",
+                                    "title": "AI正在回复",
+                                    "detail": visible_text,
+                                }
+                            )
                     content_advanced = received_size - last_reported_size >= 24
                     heartbeat_due = bool(reasoning_delta) and (
                         received_chunks == 1 or now - last_reported_at >= 1.0
@@ -488,8 +544,10 @@ class OpenAICompatibleModelGateway:
                         last_reported_at = now
                         progress_callback(
                             {
-                                "phase": "narrative",
-                                "title": "AI正在生成叙事结构",
+                                "phase": phase,
+                                "event_id": f"{phase}-thinking",
+                                "status": "running",
+                                "title": "AI正在生成回复",
                                 "detail": (
                                     f"模型已返回 {received_chunks} 个流式分块，"
                                     "正在生成并校验可执行方案"
@@ -503,6 +561,16 @@ class OpenAICompatibleModelGateway:
             raise ModelGatewayError("模型流式响应不是有效的结构化JSON") from error
         if not isinstance(result, dict):
             raise ModelGatewayError("模型流式响应必须是结构化JSON对象")
+        if last_visible_text:
+            progress_callback(
+                {
+                    "phase": phase,
+                    "event_id": f"{phase}-response",
+                    "status": "completed",
+                    "title": "AI回复已生成",
+                    "detail": last_visible_text,
+                }
+            )
         return result
 
     def _endpoint(self) -> str:
@@ -575,6 +643,66 @@ _NARRATIVE_ROLES = {
 }
 
 
+def _extract_partial_json_string(content: str, field: str) -> str:
+    """从尚未完成的JSON正文中提取指定字符串字段的可见部分。
+
+    参数:
+        content: 已累计收到、可能尚不完整的JSON正文。
+        field: 允许向用户展示的字符串字段名。
+
+    返回:
+        已完成反转义的字段可见文本；字段尚未开始时返回空字符串。
+    """
+    marker = f'"{field}"'
+    marker_index = content.find(marker)
+    if marker_index < 0:
+        return ""
+    colon_index = content.find(":", marker_index + len(marker))
+    if colon_index < 0:
+        return ""
+    quote_index = colon_index + 1
+    while quote_index < len(content) and content[quote_index].isspace():
+        quote_index += 1
+    if quote_index >= len(content) or content[quote_index] != '"':
+        return ""
+    visible: list[str] = []
+    index = quote_index + 1
+    escapes = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+    while index < len(content):
+        character = content[index]
+        if character == '"':
+            break
+        if character != "\\":
+            visible.append(character)
+            index += 1
+            continue
+        if index + 1 >= len(content):
+            break
+        escaped = content[index + 1]
+        if escaped == "u":
+            code = content[index + 2 : index + 6]
+            if len(code) < 4:
+                break
+            try:
+                visible.append(chr(int(code, 16)))
+            except ValueError:
+                break
+            index += 6
+            continue
+        visible.append(escapes.get(escaped, escaped))
+        index += 2
+    return "".join(visible).strip()
+
+
 def _validate_narrative_plan(result: Any, candidate_ids: list[str]) -> dict:
     """严格校验模型返回的叙事候选选择结果。
 
@@ -588,9 +716,12 @@ def _validate_narrative_plan(result: Any, candidate_ids: list[str]) -> dict:
     异常:
         ModelGatewayError: 顶层结构、槽位、候选 ID 或建议不符合协议时抛出。
     """
-    expected_keys = {"slots", "missing_roles", "reshoot_suggestions"}
-    if not isinstance(result, dict) or set(result) != expected_keys:
+    required_keys = {"slots", "missing_roles", "reshoot_suggestions"}
+    allowed_key_sets = (required_keys, required_keys | {"summary"})
+    if not isinstance(result, dict) or set(result) not in allowed_key_sets:
         raise ModelGatewayError("叙事模型结果顶层字段不符合协议")
+    if "summary" in result:
+        _validate_short_text(result["summary"], "summary", maximum=500)
     slots = result["slots"]
     if not isinstance(slots, list):
         raise ModelGatewayError("叙事模型 slots 必须是数组")

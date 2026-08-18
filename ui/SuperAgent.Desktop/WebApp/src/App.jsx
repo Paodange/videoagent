@@ -29,7 +29,7 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-import { applyRequirementDescription, buildRequirementDescription, buildRevisionClipContext, durationToMilliseconds, getLiveAgentEventElapsedMs, millisecondsToDurationInput, normalizeCreativeConstraints } from "./creation-options.js";
+import { applyRequirementDescription, buildRequirementDescription, buildRevisionClipContext, durationToMilliseconds, getLiveAgentEventElapsedMs, millisecondsToDurationInput, normalizeCreativeConstraints, upsertAgentEvent } from "./creation-options.js";
 import { postHostMessage } from "./host-bridge.js";
 
 const initialPrompt = "";
@@ -721,7 +721,7 @@ export function App() {
         if (workspaceAnalysis) setAnalyzingMaterials(data.status === "running" || data.status === "queued"); else { setGenerating(data.stage < 4); setImporting(data.stage === 4); setStage(data.stage); setActivePhase((value) => data.phase ?? value); setWorkflowStartedAt((value) => value ?? Date.now()); }
         setWorkflowMessage(data.message); setError(""); if (data.stage <= 1) { setMaterialProgress({ progress: data.progress, current: data.current, total: data.total, phase: data.phase }); setMaterials((items) => items.map((item) => ({ ...item, countText: data.total ? `${data.current ?? 0}/${data.total} ${data.phase === "analysis" ? "分析中" : "扫描中"}` : data.message?.includes("分析") ? "正在分析" : "正在扫描" }))); }
       } else if (data.type === "agent-event") {
-        setAgentEvents((current) => current.some((item) => item.eventId === data.eventId) ? current : [...current, data]);
+        setAgentEvents((current) => upsertAgentEvent(current, data));
       } else if (data.type === "materials-scanned") {
         const ready = data.status?.summary?.total > 0 && data.status.summary.completed === data.status.summary.total;
         setGenerating(false); setStage(ready ? 1 : 0); setAnalysisStatus(data.status); setAnalysisReady(ready); setWorkflowMessage(ready ? "扫描完成，已复用当前项目分析" : `扫描完成：${data.status?.summary?.needs_analysis ?? 0} 个待分析，${data.status?.summary?.cached ?? 0} 个可复用`); setMaterialProgress({ progress: 100, current: data.status?.summary?.total, total: data.status?.summary?.total, phase: "scan" }); setMaterials((items) => items.map((item) => ({ ...item, countText: `${data.status?.summary?.total ?? 0} 个视频` })));
