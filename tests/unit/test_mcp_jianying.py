@@ -4,6 +4,8 @@ import asyncio
 from pathlib import Path
 
 from video_agent.mcp import jianying_tools, server
+from video_agent.adapters.jianying.direct_draft import DirectDraftWriter
+from video_agent.adapters.jianying.version import JianyingVersionInfo
 
 
 def _create_edit(tmp_path: Path, monkeypatch) -> tuple[dict, dict]:
@@ -151,10 +153,6 @@ def test_server_registers_jianying_export_tool() -> None:
     assert "edit_export_jianying" in {tool.name for tool in tools}
 
 
-from video_agent.adapters.jianying.version import JianyingVersionInfo
-from video_agent.adapters.jianying.direct_draft import DirectDraftWriter
-
-
 def _legacy_version_info() -> JianyingVersionInfo:
     return JianyingVersionInfo(
         version=(5, 9, 0),
@@ -199,6 +197,28 @@ def test_export_jianying_uses_direct_write_for_legacy_version(tmp_path: Path, mo
     assert result["confirmation_required"] is False
     assert result["jianying_version"] == "5.9.0"
     assert "next_cli_args" not in result
+
+
+def test_export_jianying_can_force_ui_automation_for_legacy_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证桌面端可强制生成UI自动化导入包而不执行草稿直写。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    _, edit = _create_edit(tmp_path, monkeypatch)
+    monkeypatch.setattr(jianying_tools, "detect_jianying_version", lambda: _legacy_version_info())
+    monkeypatch.setattr(jianying_tools, "prepare_import_package", _fake_prepare)
+
+    task = jianying_tools.edit_export_jianying(
+        edit["id"], "目标草稿", force_ui_automation=True
+    )
+
+    assert task["status"] == "completed"
+    assert task["result"]["strategy"] == "import_package"
+    assert task["result"]["confirmation_required"] is True
 
 
 def test_export_jianying_uses_import_package_for_modern_version(tmp_path: Path, monkeypatch) -> None:

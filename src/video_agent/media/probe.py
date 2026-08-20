@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 import json
-import shutil
 import subprocess
 from fractions import Fraction
 from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict
+from video_agent.runtime import resolve_executable
 
 
 class MediaProbeError(RuntimeError):
@@ -79,7 +79,7 @@ def probe_media(path: Path) -> MediaInfo:
         MediaProbeError: 文件不存在、FFprobe 不可用或探测失败时抛出。
     """
     path = path.resolve()
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = resolve_executable("ffprobe")
     if not path.is_file():
         raise MediaProbeError(f"媒体文件不存在: {path}")
     if not ffprobe:

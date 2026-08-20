@@ -1,6 +1,6 @@
-from pathlib import Path
 import ctypes
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -77,6 +77,20 @@ class FakeEditor:
     def set_focus(self) -> None:
         """记录一次窗口聚焦调用。"""
         self.focus_count += 1
+
+
+def test_subtitle_import_point_matches_jianying_10_7_card() -> None:
+    """验证字幕坐标兜底命中剪映10.7的本地字幕卡片中心。"""
+    editor = FakeEditor(FakeRectangle(width=1920, height=1080))
+
+    assert ui_automation._subtitle_import_point(editor) == (240, 413)
+
+
+def test_single_video_fallback_points_match_jianying_10_7_card() -> None:
+    """验证单视频坐标兜底命中剪映10.7素材卡片及其加号。"""
+    video, _ = ui_automation._single_material_fallback_points()
+
+    assert video == ((266, 285), (337, 325))
 
 
 def test_activate_editor_retries_until_foreground(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,7 +293,40 @@ def test_assemble_timeline_uses_coordinates_only_when_material_controls_missing(
 
     result = ui_automation.assemble_jianying_timeline()
 
-    assert moves == [(266, 493), (470, 493)]
-    assert clicks[-2:] == [(335, 530), (539, 530)]
+    assert moves == [(266, 285), (470, 493)]
+    assert clicks[-2:] == [(337, 325), (539, 530)]
     assert result["verification"] == "coordinate_fallback"
     assert result["evidence"]["coordinate_fallback"] is True
+
+
+def test_assemble_timeline_rejects_multi_clip_coordinate_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """验证多个可编辑片段缺少素材控件时拒绝使用不可靠坐标兜底。
+
+    参数:
+        monkeypatch: pytest 提供的依赖替换工具。
+
+    异常:
+        JianyingAutomationError: 剪映未暴露足够素材控件时抛出。
+    """
+    editor = FakeEditor(FakeRectangle(1920, 1080))
+    editor.descendants = lambda: []
+    editor.element_info.class_name = "MainWindow_Test"
+    desktop = SimpleNamespace(windows=lambda: [editor])
+    mouse = SimpleNamespace(click=lambda **_: None, move=lambda **_: None)
+    keyboard = SimpleNamespace(send_keys=lambda _: None)
+    monkeypatch.setitem(
+        sys.modules,
+        "pywinauto",
+        SimpleNamespace(Desktop=lambda **_: desktop, keyboard=keyboard, mouse=mouse),
+    )
+    monkeypatch.setattr(ui_automation, "_activate_editor", lambda: editor)
+    monkeypatch.setattr(ui_automation, "_is_jianying_process", lambda _: True)
+    monkeypatch.setattr(ui_automation, "_click_top_tab", lambda *_: None)
+    monkeypatch.setattr(ui_automation.time, "sleep", lambda _: None)
+
+    with pytest.raises(ui_automation.JianyingAutomationError, match="足够素材控件"):
+        ui_automation.assemble_jianying_timeline(
+            video_clip_count=2, audio_clip_count=2
+        )

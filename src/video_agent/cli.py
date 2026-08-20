@@ -29,11 +29,18 @@ from video_agent.adapters.jianying import (
 )
 from video_agent.media import MediaProbeError, probe_media
 from video_agent.timeline import Timeline
+from video_agent.runtime import apply_desktop_environment
 
 
 app = typer.Typer(no_args_is_help=True, help="Video Agent development CLI.")
 diagnostics_app = typer.Typer(no_args_is_help=True, help="Collect privacy-safe diagnostics.")
 app.add_typer(diagnostics_app, name="diagnostics")
+
+
+def main() -> None:
+    """加载桌面配置并启动 SuperAgent 命令行。"""
+    apply_desktop_environment()
+    app()
 
 
 @app.command("doctor")

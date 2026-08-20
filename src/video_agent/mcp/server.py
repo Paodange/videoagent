@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import os
-from ipaddress import ip_address
+import shutil
+from contextlib import contextmanager
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from hashlib import sha256
+from ipaddress import ip_address
 from pathlib import Path
 from threading import RLock
-from typing import Callable
+from time import monotonic
+from typing import Callable, Iterator
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -29,7 +33,10 @@ from video_agent.analysis import (
     MaterialAnalysis,
     MaterialAnalysisStatus,
     MaterialSegment,
+    build_analysis_cache_id,
+    build_analysis_signature,
     detect_video_segments,
+    hash_file_sha256,
     sample_keyframe_positions,
     stable_segment_id,
 )
@@ -39,16 +46,32 @@ from video_agent.analysis.finished import (
 )
 from video_agent.analysis.interfaces import (
     CapabilityUnavailableError,
-    TranscriptSpan,
     Transcriber,
+    TranscriptSpan,
     VisualAnalyzer,
 )
 from video_agent.config import TrialConfig, TrialMode, load_trial_config
-from video_agent.editing import search_segments, select_materials_with_fallback
-from video_agent.media.probe import probe_media
+from video_agent.editing import (
+    LogicalEditPlan,
+    NarrativeRole,
+    NarrativeSlot,
+    SpeechPassage,
+    build_deterministic_narrative_plan,
+    build_speech_passages,
+    build_speech_sentences,
+    deduplicate_passages,
+    parse_revision_operations,
+    revise_video_timeline,
+    search_segments,
+    select_materials_with_fallback,
+    validate_passage_sequence,
+    validate_source_diversity,
+)
 from video_agent.mcp.jianying_tools import edit_export_jianying
+from video_agent.media.probe import probe_media
 from video_agent.models import ModelGatewayConfig, OpenAICompatibleModelGateway
 from video_agent.projects import FinishedVideoReport
+from video_agent.runtime import apply_desktop_environment
 from video_agent.security import REDACTED, redact, validate_project_directories
 from video_agent.storage import SQLiteRecordStore
 from video_agent.styles import (
@@ -61,13 +84,47 @@ from video_agent.styles import (
 )
 from video_agent.timeline import Canvas, Clip, Timeline, Track, TrackType
 
-
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi"}
 MEDIA_EXTENSIONS = VIDEO_EXTENSIONS | {".mp3", ".wav", ".m4a", ".jpg", ".jpeg", ".png"}
 mcp = FastMCP("Video Agent", json_response=True)
+_AGENT_PROGRESS: ContextVar[Callable[[dict], None] | None] = ContextVar(
+    "video_agent_progress", default=None
+)
+
+
+@contextmanager
+def agent_progress_scope(callback: Callable[[dict], None]) -> Iterator[None]:
+    """在当前桌面桥接调用范围内安装Agent进度接收函数。
+
+    参数:
+        callback: 接收阶段、标题和安全说明字典的同步函数。
+
+    返回:
+        进入后可由叙事领域代码发送进度、退出时恢复原上下文的上下文管理器。
+    """
+    token = _AGENT_PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _AGENT_PROGRESS.reset(token)
+
+
+def _emit_agent_progress(phase: str, title: str, detail: str) -> None:
+    """向当前桌面调用发送不包含私密推理的Agent进度。
+
+    参数:
+        phase: 当前工作阶段标识。
+        title: 用户可读的短标题。
+        detail: 候选数量、校验动作或模型接收进度等安全说明。
+    """
+    callback = _AGENT_PROGRESS.get()
+    if callback is not None:
+        callback({"phase": phase, "title": title, "detail": detail})
 _STATE_LOCK = RLock()
 _EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="video-agent")
 _RECOVERED_DATA_DIRS: set[Path] = set()
+_TRANSCRIPT_END_CLAMP_MS = 500
+_TRANSCRIPT_TAIL_DISCARD_MS = 3000
 
 
 def _trial_config() -> tuple[TrialConfig, bool]:
@@ -293,6 +350,37 @@ def _material_id(project_id: str, relative_path: str) -> str:
     """
     digest = sha256(f"{project_id}\0{relative_path}".encode()).hexdigest()
     return f"material_{digest}"
+
+
+def _analysis_signature(enable_transcription: bool, enable_vision: bool) -> str:
+    """生成当前素材分析能力与模型配置的稳定签名。
+
+    参数:
+        enable_transcription: 本次是否启用语音转录。
+        enable_vision: 本次是否启用视觉分析。
+
+    返回:
+        不含凭据的分析配置 SHA-256 签名。
+    """
+    whisper = FasterWhisperConfig.from_env() if enable_transcription else None
+    vision = VisualAnalyzerConfig.from_env() if enable_vision else None
+    return build_analysis_signature(
+        {
+            "segmentation": "scene_detection_v1",
+            "keyframe_sampling": "multi_frame_v1",
+            "transcription": {
+                "enabled": enable_transcription,
+                "model": whisper.model_name if whisper else None,
+                "device": whisper.device if whisper else None,
+                "compute_type": whisper.compute_type if whisper else None,
+            },
+            "vision": {
+                "enabled": enable_vision,
+                "base_url": vision.base_url if vision else None,
+                "model": vision.model if vision else None,
+            },
+        }
+    )
 
 
 def _style_pointer_id(project_id: str, profile_id: str) -> str:
@@ -723,6 +811,195 @@ def _list_records(kind: str) -> list[dict]:
         return SQLiteRecordStore(_data_dir()).list_records(kind)
 
 
+def _analysis_cache_dir(cache_id: str) -> Path:
+    """获取指定内容分析缓存的受控文件目录。
+
+    参数:
+        cache_id: 由内容指纹和分析签名生成的缓存 ID。
+
+    返回:
+        本地数据目录中的缓存文件绝对路径。
+
+    异常:
+        ValueError: 缓存 ID 包含路径字符时抛出。
+        OSError: 缓存目录无法创建时抛出。
+    """
+    if Path(cache_id).name != cache_id:
+        raise ValueError("分析缓存 ID 不得包含路径字符")
+    path = (_data_dir() / "analysis-cache" / cache_id).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _persist_analysis_cache(
+    analysis: MaterialAnalysis,
+    segments: list[MaterialSegment],
+    transcript_spans: list[TranscriptSpan],
+) -> None:
+    """将已完成分析转换为不绑定项目路径的跨项目缓存。
+
+    参数:
+        analysis: 已完成且含内容指纹和配置签名的素材分析。
+        segments: 当前素材的全部可信片段。
+        transcript_spans: 当前素材的逐句转录结果。
+
+    异常:
+        ValueError: 分析状态或缓存身份不满足持久化条件时抛出。
+        OSError: 关键帧或缓存目录无法复制时抛出。
+    """
+    if (
+        analysis.status != MaterialAnalysisStatus.COMPLETED
+        or analysis.content_sha256 is None
+        or analysis.analysis_signature is None
+    ):
+        raise ValueError("仅允许缓存具有内容指纹和配置签名的完整分析")
+    cache_id = build_analysis_cache_id(
+        analysis.content_sha256, analysis.analysis_signature
+    )
+    cache_dir = _analysis_cache_dir(cache_id)
+    cached_segments: list[dict] = []
+    for segment in segments:
+        payload = segment.model_dump(
+            mode="json", exclude={"id", "project_id", "material_id"}
+        )
+        keyframe_path = payload.pop("keyframe_path")
+        cached_keyframe = None
+        if keyframe_path:
+            cached_path = cache_dir / f"segment_{segment.index}.jpg"
+            shutil.copy2(Path(keyframe_path), cached_path)
+            cached_keyframe = cached_path.name
+        payload["cached_keyframe"] = cached_keyframe
+        cached_segments.append(payload)
+    now = _now()
+    try:
+        existing = _read("content_analysis_caches", cache_id)
+    except ValueError:
+        existing = {}
+    _write(
+        "content_analysis_caches",
+        {
+            "id": cache_id,
+            "content_sha256": analysis.content_sha256,
+            "analysis_signature": analysis.analysis_signature,
+            "status": analysis.status,
+            "capabilities": [
+                item.model_dump(mode="json") for item in analysis.capabilities
+            ],
+            "segments": cached_segments,
+            "transcript_spans": [
+                span.model_dump(mode="json") for span in transcript_spans
+            ],
+            "limitations": analysis.limitations,
+            "failures": analysis.failures,
+            "created_at": existing.get("created_at", now),
+            "updated_at": now,
+            "last_hit_at": existing.get("last_hit_at"),
+            "hit_count": existing.get("hit_count", 0),
+        },
+    )
+
+
+def _restore_analysis_cache(
+    *,
+    project_id: str,
+    material: dict,
+    analysis_signature: str,
+    analysis_dir: Path,
+) -> MaterialAnalysis | None:
+    """尝试将跨项目内容缓存恢复为当前项目的分析记录。
+
+    参数:
+        project_id: 当前项目 ID。
+        material: 当前扫描索引中的素材记录。
+        analysis_signature: 本次分析配置签名。
+        analysis_dir: 当前项目授权输出目录内的分析目录。
+
+    返回:
+        缓存命中时返回重建后的素材分析，否则返回空值。
+
+    异常:
+        OSError: 缓存关键帧或项目分析目录无法读取或写入时抛出。
+        pydantic.ValidationError: 缓存结构被篡改时抛出。
+    """
+    content_sha256 = material["content_sha256"]
+    cache_id = build_analysis_cache_id(content_sha256, analysis_signature)
+    try:
+        cache = _read("content_analysis_caches", cache_id)
+    except ValueError:
+        return None
+    if (
+        cache.get("content_sha256") != content_sha256
+        or cache.get("analysis_signature") != analysis_signature
+        or cache.get("status") != MaterialAnalysisStatus.COMPLETED
+    ):
+        return None
+    material_id = material["id"]
+    cache_dir = _analysis_cache_dir(cache_id)
+    segment_ids: list[str] = []
+    for cached in cache["segments"]:
+        index = cached["index"]
+        segment_id = stable_segment_id(
+            material_id, index, cached["start_ms"], cached["end_ms"]
+        )
+        cached_keyframe = cached.get("cached_keyframe")
+        keyframe_path = None
+        if cached_keyframe:
+            source = (cache_dir / Path(cached_keyframe).name).resolve()
+            destination = _require_within(
+                analysis_dir / material_id / f"{segment_id}.jpg", analysis_dir
+            )
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+            keyframe_path = str(destination)
+        payload = {
+            key: value for key, value in cached.items() if key != "cached_keyframe"
+        }
+        segment = MaterialSegment(
+            **payload,
+            id=segment_id,
+            project_id=project_id,
+            material_id=material_id,
+            keyframe_path=keyframe_path,
+        )
+        _write("material_segments", segment.model_dump(mode="json"))
+        segment_ids.append(segment_id)
+    spans = [TranscriptSpan.model_validate(item) for item in cache["transcript_spans"]]
+    if spans:
+        _write(
+            "material_transcripts",
+            {
+                "id": material_id,
+                "project_id": project_id,
+                "material_id": material_id,
+                "spans": [span.model_dump(mode="json") for span in spans],
+            },
+        )
+    analysis = MaterialAnalysis(
+        id=material_id,
+        project_id=project_id,
+        material_id=material_id,
+        relative_path=material["relative_path"],
+        size_bytes=material["size_bytes"],
+        mtime_ns=material["mtime_ns"],
+        content_sha256=content_sha256,
+        analysis_signature=analysis_signature,
+        cache_hit=True,
+        status=cache["status"],
+        capabilities=cache["capabilities"],
+        segment_ids=segment_ids,
+        limitations=cache["limitations"],
+        failures=cache["failures"],
+        analyzed_at=_now(),
+    )
+    _write("material_analyses", analysis.model_dump(mode="json"))
+    cache.update(
+        last_hit_at=_now(),
+        hit_count=int(cache.get("hit_count", 0)) + 1,
+    )
+    _write("content_analysis_caches", cache)
+    return analysis
+
+
 def _clear_material_analysis(
     material_id: str, analysis_dir: Path, *, delete_analysis: bool
 ) -> None:
@@ -745,6 +1022,7 @@ def _clear_material_analysis(
             keyframe = _require_within(Path(keyframe_path), analysis_dir)
             keyframe.unlink(missing_ok=True)
         _delete("material_segments", record["id"])
+    _delete("material_transcripts", material_id)
     material_dir = _require_within(analysis_dir / material_id, analysis_dir)
     if material_dir.is_dir():
         for path in sorted(
@@ -860,12 +1138,55 @@ def _new_task(task_type: str, project_id: str, edit_id: str | None = None) -> di
         "edit_id": edit_id,
         "status": "queued",
         "progress": 0,
+        "current": 0,
+        "total": 0,
+        "phase": task_type,
         "message": "任务已排队",
         "cancel_requested": False,
         "created_at": _now(),
         "updated_at": _now(),
     }
     return _write("tasks", task)
+
+
+def _update_task_progress(
+    task_id: str,
+    current: int,
+    total: int,
+    phase: str,
+    message: str,
+) -> dict:
+    """持久化后台任务的可展示进度。
+
+    参数:
+        task_id: 待更新的任务ID。
+        current: 当前处理到的素材序号，未开始时为0。
+        total: 本阶段素材总数。
+        phase: 当前处理阶段标识。
+        message: 面向用户的进度说明。
+
+    返回:
+        更新后的任务记录。
+
+    异常:
+        ValueError: 进度范围、阶段或消息不合法时抛出。
+    """
+    if total < 0 or current < 0 or current > total:
+        raise ValueError("任务进度范围不合法")
+    if not phase.strip() or not message.strip():
+        raise ValueError("任务阶段和进度说明不能为空")
+    progress = round(current * 100 / total) if total else 0
+    with _STATE_LOCK:
+        task = _read("tasks", task_id)
+        task.update(
+            progress=progress,
+            current=current,
+            total=total,
+            phase=phase,
+            message=message,
+            updated_at=_now(),
+        )
+        return _write("tasks", task)
 
 
 def _finish_task(
@@ -1092,7 +1413,17 @@ def project_scan_materials(project_id: str) -> dict:
             and path.resolve().is_relative_to(materials_dir)
         )
         materials, failures = [], []
-        for path in paths:
+        _update_task_progress(
+            task["id"], 0, len(paths), "scan", f"已发现 {len(paths)} 个媒体文件"
+        )
+        for position, path in enumerate(paths, start=1):
+            _update_task_progress(
+                task["id"],
+                position,
+                len(paths),
+                "scan",
+                f"正在扫描第 {position}/{len(paths)} 个素材：{path.name}",
+            )
             try:
                 relative_path = path.relative_to(materials_dir).as_posix()
                 material = probe_media(path).model_dump(mode="json")
@@ -1100,10 +1431,14 @@ def project_scan_materials(project_id: str) -> dict:
                     id=_material_id(project_id, relative_path),
                     relative_path=relative_path,
                     mtime_ns=path.stat().st_mtime_ns,
+                    content_sha256=hash_file_sha256(path),
+                    hash_algorithm="sha256",
                 )
                 materials.append(material)
             except Exception as error:
-                failures.append({"path": str(path), "error": _safe_error_message(error)})
+                failures.append(
+                    {"path": str(path), "error": _safe_error_message(error)}
+                )
         index = {
             "id": project_id,
             "materials": materials,
@@ -1154,14 +1489,13 @@ def project_analyze_materials(
         project = _authorized_project(project_id)
         transcriber = _create_transcriber() if enable_transcription else None
         visual_analyzer, visual_denial = (
-            _create_project_visual_analyzer(project)
-            if enable_vision
-            else (None, None)
+            _create_project_visual_analyzer(project) if enable_vision else (None, None)
         )
         materials_dir = Path(project["materials_dir"])
         output_dir = Path(project["output_dir"])
         analysis_dir = _require_within(output_dir / "analysis", output_dir)
         analysis_dir.mkdir(parents=True, exist_ok=True)
+        analysis_signature = _analysis_signature(enable_transcription, enable_vision)
         index = _read("materials", project_id)
         videos = [
             item
@@ -1169,7 +1503,10 @@ def project_analyze_materials(
             if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
             and any(stream["type"] == "video" for stream in item["streams"])
         ]
-        analyzed = skipped = failed = 0
+        _update_task_progress(
+            task["id"], 0, len(videos), "analysis", f"准备分析 {len(videos)} 个视频素材"
+        )
+        analyzed = skipped = reused = failed = 0
         failures: list[dict[str, str]] = []
         limitations: set[str] = {"尚无向量或模型语义片段检索"}
         if enable_transcription and transcriber is None:
@@ -1190,7 +1527,14 @@ def project_analyze_materials(
             _clear_material_analysis(
                 removed_material_id, analysis_dir, delete_analysis=True
             )
-        for material in videos:
+        for position, material in enumerate(videos, start=1):
+            _update_task_progress(
+                task["id"],
+                position,
+                len(videos),
+                "analysis",
+                f"正在分析第 {position}/{len(videos)} 个素材：{Path(material['path']).name}",
+            )
             material_id = material["id"]
             analysis_ids.append(material_id)
             try:
@@ -1207,8 +1551,8 @@ def project_analyze_materials(
                     if (
                         existing is not None
                         and existing.status == MaterialAnalysisStatus.COMPLETED
-                        and existing.size_bytes == material["size_bytes"]
-                        and existing.mtime_ns == material["mtime_ns"]
+                        and existing.content_sha256 == material.get("content_sha256")
+                        and existing.analysis_signature == analysis_signature
                         and (
                             transcriber is None
                             or any(
@@ -1237,6 +1581,17 @@ def project_analyze_materials(
                             )
                         continue
 
+                    cached = _restore_analysis_cache(
+                        project_id=project_id,
+                        material=material,
+                        analysis_signature=analysis_signature,
+                        analysis_dir=analysis_dir,
+                    )
+                    if cached is not None:
+                        reused += 1
+                        limitations.update(cached.limitations)
+                        continue
+
                 # 重建前撤销旧片段，确保失败或边界变化后旧结果不会进入后续检索。
                 _clear_material_analysis(
                     material_id, analysis_dir, delete_analysis=False
@@ -1257,6 +1612,7 @@ def project_analyze_materials(
                         else "本次分析未启用视觉分析能力"
                     )
                 segment_ids: list[str] = []
+                segment_records: list[MaterialSegment] = []
                 keyframe_failures: list[str] = []
                 optional_failures: list[str] = []
                 transcript_spans: list[TranscriptSpan] = []
@@ -1269,6 +1625,18 @@ def project_analyze_materials(
                 else:
                     try:
                         transcript_spans = transcriber.transcribe(source)
+                        _write(
+                            "material_transcripts",
+                            {
+                                "id": material_id,
+                                "project_id": project_id,
+                                "material_id": material_id,
+                                "spans": [
+                                    span.model_dump(mode="json")
+                                    for span in transcript_spans
+                                ],
+                            },
+                        )
                         transcription_capability = AnalysisCapabilityState(
                             capability=AnalysisCapability.TRANSCRIPTION,
                             status=CapabilityStatus.AVAILABLE,
@@ -1403,6 +1771,7 @@ def project_analyze_materials(
                     )
                     _write("material_segments", segment.model_dump(mode="json"))
                     segment_ids.append(segment_id)
+                    segment_records.append(segment)
 
                 keyframe_capability = AnalysisCapabilityState(
                     capability=AnalysisCapability.KEYFRAME_EXTRACTION,
@@ -1459,6 +1828,8 @@ def project_analyze_materials(
                     relative_path=material["relative_path"],
                     size_bytes=material["size_bytes"],
                     mtime_ns=material["mtime_ns"],
+                    content_sha256=material["content_sha256"],
+                    analysis_signature=analysis_signature,
                     status=(
                         MaterialAnalysisStatus.PARTIAL
                         if all_failures
@@ -1477,6 +1848,8 @@ def project_analyze_materials(
                     analyzed_at=_now(),
                 )
                 _write("material_analyses", analysis.model_dump(mode="json"))
+                if analysis.status == MaterialAnalysisStatus.COMPLETED:
+                    _persist_analysis_cache(analysis, segment_records, transcript_spans)
                 limitations.update(material_limits)
                 if keyframe_failures:
                     limitations.add("部分片段未能抽取关键帧")
@@ -1499,6 +1872,8 @@ def project_analyze_materials(
                     relative_path=material["relative_path"],
                     size_bytes=material["size_bytes"],
                     mtime_ns=material["mtime_ns"],
+                    content_sha256=material.get("content_sha256"),
+                    analysis_signature=analysis_signature,
                     status=MaterialAnalysisStatus.FAILED,
                     capabilities=[
                         AnalysisCapabilityState(
@@ -1536,6 +1911,7 @@ def project_analyze_materials(
             total=len(videos),
             analyzed=analyzed,
             skipped=skipped,
+            reused=reused,
             failed=failed,
             material_analysis_ids=analysis_ids,
             failures=failures,
@@ -1544,7 +1920,7 @@ def project_analyze_materials(
         )
         _write("analysis_reports", report.model_dump(mode="json"))
         return (
-            f"分析完成，处理 {analyzed} 个，跳过 {skipped} 个，失败 {failed} 个",
+            f"分析完成，处理 {analyzed} 个，复用 {reused} 个，跳过 {skipped} 个，失败 {failed} 个",
             report.model_dump(mode="json"),
         )
 
@@ -1711,6 +2087,276 @@ def project_get_finished_video_report(project_id: str) -> dict:
         ):
             raise ValueError(f"历史成片指标记录已被篡改: {metric.video_id}")
     return report.model_dump(mode="json")
+
+
+@mcp.tool()
+def project_get_material_analysis_status(
+    project_id: str,
+    enable_transcription: bool = True,
+    enable_vision: bool = False,
+) -> dict:
+    """汇总项目逐素材分析状态和可复用缓存情况。
+
+    参数:
+        project_id: 待查询的项目 ID。
+        enable_transcription: 预期分析是否启用语音转录。
+        enable_vision: 预期分析是否启用视觉分析。
+
+    返回:
+        包含项目汇总、逐素材状态、转录数量和缓存命中的字典。
+
+    异常:
+        ValueError: 项目、授权或素材扫描索引不存在或被篡改时抛出。
+        OSError: 项目或分析记录无法读取时抛出。
+    """
+    _authorized_project(project_id)
+    index = _read("materials", project_id)
+    signature = _analysis_signature(enable_transcription, enable_vision)
+    materials: list[dict] = []
+    summary = {
+        "total": 0,
+        "needs_analysis": 0,
+        "cached": 0,
+        "completed": 0,
+        "partial": 0,
+        "failed": 0,
+        "duration_ms": 0,
+    }
+    for material in index["materials"]:
+        if Path(material["path"]).suffix.lower() not in VIDEO_EXTENSIONS or not any(
+            stream["type"] == "video" for stream in material["streams"]
+        ):
+            continue
+        content_sha256 = material.get("content_sha256")
+        analysis = None
+        try:
+            analysis = MaterialAnalysis.model_validate(
+                _read("material_analyses", material["id"])
+            )
+        except ValueError:
+            pass
+        cache = None
+        if content_sha256:
+            cache_id = build_analysis_cache_id(content_sha256, signature)
+            try:
+                cache = _read("content_analysis_caches", cache_id)
+            except ValueError:
+                pass
+        if (
+            analysis is not None
+            and analysis.content_sha256 == content_sha256
+            and analysis.analysis_signature == signature
+        ):
+            status = analysis.status.value
+            capabilities = analysis.capabilities
+            cache_hit = analysis.cache_hit
+            failures = analysis.failures
+            try:
+                transcript = _read("material_transcripts", material["id"])
+                span_count = len(transcript.get("spans", []))
+            except ValueError:
+                span_count = 0
+        elif cache is not None and cache.get("status") == "completed":
+            status = "cached"
+            capabilities = [
+                AnalysisCapabilityState.model_validate(item)
+                for item in cache.get("capabilities", [])
+            ]
+            cache_hit = True
+            failures = cache.get("failures", [])
+            span_count = len(cache.get("transcript_spans", []))
+        else:
+            status = "needs_analysis"
+            capabilities = []
+            cache_hit = False
+            failures = []
+            span_count = 0
+        transcription = next(
+            (
+                state.status.value
+                for state in capabilities
+                if state.capability == AnalysisCapability.TRANSCRIPTION
+            ),
+            "pending" if enable_transcription else "disabled",
+        )
+        duration_ms = material.get("duration_ms") or 0
+        item = {
+            "material_id": material["id"],
+            "relative_path": material["relative_path"],
+            "duration_ms": duration_ms,
+            "content_sha256": content_sha256,
+            "status": status,
+            "transcription_status": transcription,
+            "sentence_or_span_count": span_count,
+            "cache_hit": cache_hit,
+            "analysis_signature": signature,
+            "failures": failures,
+        }
+        materials.append(item)
+        summary["total"] += 1
+        summary["duration_ms"] += duration_ms
+        summary[status] += 1
+    return {
+        "id": project_id,
+        "project_id": project_id,
+        "analysis_signature": signature,
+        "summary": summary,
+        "materials": materials,
+        "updated_at": index["updated_at"],
+    }
+
+
+@mcp.tool()
+def project_get_material_transcripts(project_id: str) -> dict:
+    """读取项目素材的自动识别原文和当前人工校正结果。
+
+    参数:
+        project_id: 待读取逐句转录的项目 ID。
+
+    返回:
+        包含素材相对路径、时长和逐句原文、校正文案及选用偏好的字典。
+
+    异常:
+        ValueError: 项目、素材索引或转录记录归属不可信时抛出。
+        OSError: 项目、素材或转录记录无法读取时抛出。
+    """
+    project = _authorized_project(project_id)
+    index = _read("materials", project_id)
+    materials = []
+    for material in index["materials"]:
+        if Path(material["path"]).suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        try:
+            transcript = _read("material_transcripts", material["id"])
+        except ValueError:
+            spans = []
+        else:
+            if (
+                transcript.get("id") != material["id"]
+                or transcript.get("material_id") != material["id"]
+                or transcript.get("project_id") != project["id"]
+            ):
+                raise ValueError(f"素材转录记录归属已被篡改: {material['id']}")
+            spans = transcript.get("spans", [])
+        corrections = _read_transcript_corrections(project_id, material["id"])
+        correction_by_index = {
+            item["span_index"]: item for item in corrections.get("items", [])
+        }
+        material_spans = []
+        for span_index, raw_span in enumerate(spans):
+            span = TranscriptSpan.model_validate(raw_span)
+            correction = correction_by_index.get(span_index)
+            valid_correction = correction if _correction_matches_span(correction, span) else None
+            corrected_text = (
+                valid_correction.get("corrected_text") if valid_correction else None
+            )
+            preference = (
+                valid_correction.get("selection_preference", "normal")
+                if valid_correction
+                else "normal"
+            )
+            material_spans.append(
+                {
+                    "span_index": span_index,
+                    "start_ms": span.start_ms,
+                    "end_ms": span.end_ms,
+                    "original_text": span.text,
+                    "text": corrected_text or span.text,
+                    "corrected_text": corrected_text,
+                    "selection_preference": preference,
+                    "manually_corrected": bool(corrected_text),
+                }
+            )
+        materials.append(
+            {
+                "material_id": material["id"],
+                "relative_path": material["relative_path"],
+                "duration_ms": material.get("duration_ms") or 0,
+                "spans": material_spans,
+            }
+        )
+    return {"project_id": project_id, "materials": materials, "updated_at": _now()}
+
+
+@mcp.tool()
+def project_update_transcript_span(
+    project_id: str,
+    material_id: str,
+    span_index: int,
+    corrected_text: str | None = None,
+    selection_preference: str = "normal",
+) -> dict:
+    """保存或恢复单句人工校正，并设置后续选段偏好。
+
+    参数:
+        project_id: 转录所属项目 ID。
+        material_id: 待修改素材 ID。
+        span_index: 自动识别跨度在素材内的零基索引。
+        corrected_text: 人工校正文案；为空表示恢复自动识别原文。
+        selection_preference: 选段偏好，支持 normal、preferred 和 excluded。
+
+    返回:
+        保存后的单句原文、当前文案、人工校正状态和选段偏好。
+
+    异常:
+        ValueError: 项目归属、句子索引、校正文案或选段偏好不合法时抛出。
+        OSError: 转录或校正记录无法读写时抛出。
+    """
+    _authorized_project(project_id)
+    if isinstance(span_index, bool) or not isinstance(span_index, int) or span_index < 0:
+        raise ValueError("span_index 必须是非负整数")
+    if selection_preference not in {"normal", "preferred", "excluded"}:
+        raise ValueError("selection_preference 必须是 normal、preferred 或 excluded")
+    normalized_text = corrected_text.strip() if isinstance(corrected_text, str) else None
+    if corrected_text is not None and not normalized_text:
+        normalized_text = None
+    if normalized_text is not None and len(normalized_text) > 500:
+        raise ValueError("单句校正文案不能超过500个字符")
+    index = _read("materials", project_id)
+    material = next(
+        (item for item in index["materials"] if item.get("id") == material_id),
+        None,
+    )
+    if material is None:
+        raise ValueError(f"素材不属于当前项目: {material_id}")
+    transcript = _read("material_transcripts", material_id)
+    if (
+        transcript.get("id") != material_id
+        or transcript.get("material_id") != material_id
+        or transcript.get("project_id") != project_id
+    ):
+        raise ValueError(f"素材转录记录归属已被篡改: {material_id}")
+    spans = [TranscriptSpan.model_validate(item) for item in transcript.get("spans", [])]
+    if span_index >= len(spans):
+        raise ValueError(f"逐句转录索引不存在: {span_index}")
+    span = spans[span_index]
+    record = _read_transcript_corrections(project_id, material_id)
+    items = [item for item in record.get("items", []) if item.get("span_index") != span_index]
+    if normalized_text is not None or selection_preference != "normal":
+        items.append(
+            {
+                "span_index": span_index,
+                "start_ms": span.start_ms,
+                "end_ms": span.end_ms,
+                "original_text": span.text,
+                "corrected_text": normalized_text,
+                "selection_preference": selection_preference,
+                "updated_at": _now(),
+            }
+        )
+    record.update(items=sorted(items, key=lambda item: item["span_index"]), updated_at=_now())
+    _write("transcript_corrections", record)
+    return {
+        "material_id": material_id,
+        "span_index": span_index,
+        "start_ms": span.start_ms,
+        "end_ms": span.end_ms,
+        "original_text": span.text,
+        "text": normalized_text or span.text,
+        "corrected_text": normalized_text,
+        "selection_preference": selection_preference,
+        "manually_corrected": bool(normalized_text),
+    }
 
 
 @mcp.tool()
@@ -2156,6 +2802,9 @@ def edit_create(
                 source_start_ms=source_start_ms,
                 timeline_start_ms=start,
                 duration_ms=duration,
+                include_source_audio=any(
+                    stream["type"] == "audio" for stream in material["streams"]
+                ),
             )
         )
         start += duration
@@ -2211,6 +2860,993 @@ def edit_create(
     }
     _write("edit_authorizations", {"id": edit["id"], "project_id": project_id})
     return _write("edits", edit)
+
+
+def _model_logical_plan(
+    passages: list[SpeechPassage],
+    requirement: str,
+    target_duration_ms: int,
+    gateway: OpenAICompatibleModelGateway,
+    previous_passage_ids: list[str] | None = None,
+    variation_index: int = 0,
+) -> LogicalEditPlan:
+    """使用严格模型协议构建并再次校验逻辑口播计划。
+
+    参数:
+        passages: 已完成完整句保护的可信候选。
+        requirement: 用户的自然语言成片需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        gateway: 已授权的 OpenAI-compatible 模型网关。
+        previous_passage_ids: 上一版方案已选择的可信候选ID。
+        variation_index: 从零开始的方案序号。
+
+    返回:
+        仅引用可信候选且通过本地硬约束校验的逻辑计划。
+
+    异常:
+        ValueError: 模型选择复用句子、首段依赖上文或总时长非法时抛出。
+        ModelGatewayError: 模型请求或结构化结果不符合协议时抛出。
+    """
+    deduplicated = deduplicate_passages(passages)
+    _emit_agent_progress(
+        "selection",
+        "正在清理重复候选",
+        f"{len(passages)} 个原始段落去重后保留 {len(deduplicated.passages)} 个候选",
+    )
+    passage_by_id = {item.id: item for item in deduplicated.passages}
+    candidates = [
+        {
+            "id": item.id,
+            "text": item.text,
+            "duration_ms": item.duration_ms,
+                "leading_context_dependency": item.leading_context_dependency,
+                "material_id": item.material_id,
+        }
+        for item in deduplicated.passages
+    ]
+    progress_callback = _AGENT_PROGRESS.get()
+    if progress_callback is None:
+        result = gateway.plan_narrative(
+            requirement,
+            target_duration_ms,
+            candidates,
+            previous_passage_ids=previous_passage_ids,
+            variation_index=variation_index,
+        )
+    else:
+        # 只有桌面增量协议安装了接收函数时才请求SSE，保持MCP和测试替身兼容。
+        result = gateway.plan_narrative(
+            requirement,
+            target_duration_ms,
+            candidates,
+            previous_passage_ids=previous_passage_ids,
+            variation_index=variation_index,
+            progress_callback=progress_callback,
+        )
+    selected = [passage_by_id[item["passage_id"]] for item in result["slots"]]
+    _emit_agent_progress(
+        "selection",
+        "正在校验AI选段",
+        f"AI选择了 {len(selected)} 个完整句段落，正在检查重复和上下文依赖",
+    )
+    validate_passage_sequence(selected)
+    validate_source_diversity(selected, list(deduplicated.passages))
+    actual_duration_ms = sum(item.duration_ms for item in selected)
+    limitations = []
+    if actual_duration_ms > target_duration_ms:
+        limitations.append("为保护完整句，实际时长超过目标时长")
+    return LogicalEditPlan(
+        requirement=requirement,
+        target_duration_ms=target_duration_ms,
+        actual_duration_ms=actual_duration_ms,
+        slots=tuple(
+            NarrativeSlot(
+                role=NarrativeRole(item["role"]),
+                passage_id=item["passage_id"],
+                reason=item["reason"],
+            )
+            for item in result["slots"]
+        ),
+        deduplication_groups=deduplicated.groups,
+        missing_roles=tuple(NarrativeRole(item) for item in result["missing_roles"]),
+        reshoot_suggestions=tuple(result["reshoot_suggestions"]),
+        limitations=tuple(limitations),
+    )
+
+
+def _read_transcript_corrections(project_id: str, material_id: str) -> dict:
+    """读取素材人工校正记录，不存在时返回可直接写入的空记录。
+
+    参数:
+        project_id: 校正记录所属项目 ID。
+        material_id: 校正记录所属素材 ID。
+
+    返回:
+        归属已校验的人工校正记录。
+
+    异常:
+        ValueError: 已有记录归属与请求不一致时抛出。
+    """
+    try:
+        record = _read("transcript_corrections", material_id)
+    except ValueError:
+        return {
+            "id": material_id,
+            "project_id": project_id,
+            "material_id": material_id,
+            "items": [],
+            "updated_at": _now(),
+        }
+    if (
+        record.get("id") != material_id
+        or record.get("project_id") != project_id
+        or record.get("material_id") != material_id
+    ):
+        raise ValueError(f"素材人工校正记录归属已被篡改: {material_id}")
+    return record
+
+
+def _correction_matches_span(correction: object, span: TranscriptSpan) -> bool:
+    """判断人工校正记录是否仍对应当前自动识别时间跨度。
+
+    参数:
+        correction: 可选的人工校正字典。
+        span: 当前自动识别跨度。
+
+    返回:
+        时间边界一致且结构合法时返回 True。
+    """
+    return bool(
+        isinstance(correction, dict)
+        and correction.get("start_ms") == span.start_ms
+        and correction.get("end_ms") == span.end_ms
+    )
+
+
+def _apply_transcript_corrections(
+    project_id: str, material_id: str, spans: list[TranscriptSpan]
+) -> list[TranscriptSpan]:
+    """把当前项目人工校正覆盖到可信自动转录，并移除禁止使用的句子。
+
+    参数:
+        project_id: 转录所属项目 ID。
+        material_id: 转录所属素材 ID。
+        spans: 已完成时间边界校验的自动识别跨度。
+
+    返回:
+        应用人工文案和禁止使用偏好后的可信转录跨度。
+
+    异常:
+        ValueError: 人工校正记录归属不可信时抛出。
+    """
+    record = _read_transcript_corrections(project_id, material_id)
+    correction_by_index = {
+        item["span_index"]: item
+        for item in record.get("items", [])
+        if isinstance(item, dict) and isinstance(item.get("span_index"), int)
+    }
+    result = []
+    for span_index, span in enumerate(spans):
+        correction = correction_by_index.get(span_index)
+        if not _correction_matches_span(correction, span):
+            result.append(span)
+            continue
+        if correction.get("selection_preference") == "excluded":
+            continue
+        corrected_text = correction.get("corrected_text")
+        result.append(
+            span.model_copy(update={"text": corrected_text})
+            if isinstance(corrected_text, str) and corrected_text.strip()
+            else span
+        )
+    return result
+
+
+def _trusted_transcript_spans(
+    record: dict, duration_ms: object, material_id: str
+) -> list[TranscriptSpan]:
+    """校验逐句转录边界，并吸收或丢弃识别器产生的轻微媒体尾差。
+
+    参数:
+        record: 已通过项目和素材归属校验的转录记录。
+        duration_ms: 媒体探测得到的总时长，单位毫秒。
+        material_id: 用于错误定位的素材 ID。
+
+    返回:
+        时间范围可信且不超过媒体结尾的转录片段。
+
+    异常:
+        ValueError: 媒体时长无效，或转录边界明显超出媒体范围时抛出。
+    """
+    if not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise ValueError(f"素材转录时间范围不可信: {material_id}")
+    spans = [TranscriptSpan.model_validate(item) for item in record.get("spans", [])]
+    bounded = []
+    for span in spans:
+        # Whisper 偶尔会在容器结尾后生成一条数秒尾句；完全越界且幅度较小时安全丢弃。
+        if span.start_ms >= duration_ms:
+            if span.end_ms <= duration_ms + _TRANSCRIPT_TAIL_DISCARD_MS:
+                continue
+            raise ValueError(f"素材转录时间范围不可信: {material_id}")
+        # 与真实媒体仍有重叠的分段只允许毫秒级尾差，避免掩盖损坏或篡改边界。
+        if span.end_ms > duration_ms + _TRANSCRIPT_END_CLAMP_MS:
+            raise ValueError(f"素材转录时间范围不可信: {material_id}")
+        bounded.append(
+            span.model_copy(update={"end_ms": min(span.end_ms, duration_ms)})
+        )
+    return bounded
+
+
+@mcp.tool()
+def edit_plan_logical(
+    project_id: str,
+    requirement: str,
+    target_duration_ms: int = 60000,
+    max_passage_duration_ms: int = 15000,
+    require_model: bool | None = None,
+    previous_plan_id: str | None = None,
+    selected_material_ids: list[str] | None = None,
+) -> dict:
+    """根据完整转录生成可确认的AI或规则叙事方案，但不创建剪辑。
+
+    参数:
+        project_id: 叙事方案所属项目 ID。
+        requirement: 用户的自然语言成片需求。
+        target_duration_ms: 目标成片时长，单位毫秒；完整句保护优先于目标时长。
+        max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
+        require_model: 是否强制使用AI；为空时读取桌面模型策略。
+        previous_plan_id: 需要生成不同备选方案时引用的上一版方案ID。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用项目全部视频。
+
+    返回:
+        包含规划方式、叙事槽位、原文、理由和限制的待确认方案。
+
+    异常:
+        ValueError: 项目、转录、模型策略或叙事结果不可信时抛出。
+        OSError: 项目、转录或方案记录无法读写时抛出。
+    """
+    project, _, _, sentences, passages = _load_logical_context(
+        project_id,
+        requirement,
+        target_duration_ms,
+        max_passage_duration_ms,
+        selected_material_ids,
+    )
+    _emit_agent_progress(
+        "narrative",
+        "已建立可信候选集",
+        f"从 {len(sentences)} 个完整句构建了 {len(passages)} 个候选段落",
+    )
+    candidate_fingerprint = _logical_candidate_fingerprint(passages)
+    previous_passage_ids: list[str] = []
+    variation_index = 0
+    if previous_plan_id is not None:
+        previous = _read("narrative_plans", previous_plan_id)
+        if previous.get("project_id") != project_id:
+            raise ValueError("上一版叙事方案不属于当前项目")
+        if previous.get("candidate_fingerprint") != candidate_fingerprint:
+            raise ValueError("上一版叙事方案的素材转录已经变化")
+        previous_passage_ids = [
+            item["passage_id"] for item in previous.get("slots", [])
+        ]
+        previous_variation = previous.get("variation_index", 0)
+        if (
+            isinstance(previous_variation, bool)
+            or not isinstance(previous_variation, int)
+            or previous_variation < 0
+        ):
+            raise ValueError("上一版叙事方案的备选序号不可信")
+        variation_index = previous_variation + 1
+    plan, planning_method, fallback_reason, model_call = _build_logical_plan(
+        passages,
+        requirement.strip(),
+        target_duration_ms,
+        require_model,
+        project_id=project_id,
+        previous_passage_ids=previous_passage_ids,
+        variation_index=variation_index,
+    )
+    _emit_agent_progress(
+        "narrative",
+        "叙事方案已通过本地校验",
+        f"已生成 {len(plan.slots)} 个叙事槽位，预计成片 {plan.actual_duration_ms / 1000:.1f} 秒",
+    )
+    passage_by_id = {item.id: item for item in passages}
+    slots = []
+    for slot in plan.slots:
+        passage = passage_by_id[slot.passage_id]
+        slots.append(
+            {
+                "role": slot.role.value,
+                "passage_id": passage.id,
+                "reason": slot.reason,
+                "text": passage.text,
+                "material_id": passage.material_id,
+                "start_ms": passage.start_ms,
+                "end_ms": passage.end_ms,
+                "duration_ms": passage.duration_ms,
+                "sentence_count": len(passage.sentence_ids),
+            }
+        )
+    selected_passage_ids = [item["passage_id"] for item in slots]
+    overlap_count = len(set(selected_passage_ids) & set(previous_passage_ids))
+    overlap_ratio = (
+        overlap_count / len(selected_passage_ids) if selected_passage_ids else 0.0
+    )
+    limitations = list(plan.limitations)
+    if variation_index > 0 and overlap_ratio > 0.5:
+        limitations.append(
+            f"可替换候选不足，与上一版片段重合率为 {overlap_ratio:.0%}"
+        )
+    record = {
+        "id": f"narrative_{uuid4().hex}",
+        "project_id": project["id"],
+        "status": "awaiting_confirmation",
+        "requirement": requirement.strip(),
+        "target_duration_ms": target_duration_ms,
+        "actual_duration_ms": plan.actual_duration_ms,
+        "max_passage_duration_ms": max_passage_duration_ms,
+        "planning_method": planning_method,
+        "fallback_reason": fallback_reason,
+        "previous_plan_id": previous_plan_id,
+        "selected_material_ids": selected_material_ids,
+        "variation_index": variation_index,
+        "previous_passage_ids": previous_passage_ids,
+        "overlap_count": overlap_count,
+        "overlap_ratio": overlap_ratio,
+        "model_call": model_call,
+        "candidate_count": len(passages),
+        "sentence_count": len(sentences),
+        "slots": slots,
+        "missing_roles": [item.value for item in plan.missing_roles],
+        "reshoot_suggestions": list(plan.reshoot_suggestions),
+        "limitations": limitations,
+        "logical_plan": plan.model_dump(mode="json"),
+        "candidate_fingerprint": candidate_fingerprint,
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    return _write("narrative_plans", record)
+
+
+@mcp.tool()
+def project_suggest_creation(
+    project_id: str,
+    requirement: str,
+    theme: str,
+    target_duration_ms: int,
+    narrative: str,
+    selected_material_ids: list[str] | None = None,
+) -> dict:
+    """基于项目可信逐句转录生成主题、时长和叙事方式建议。
+
+    参数:
+        project_id: 已完成素材分析的项目ID。
+        requirement: 用户当前的自然语言创作需求。
+        theme: 用户当前选择或输入的主题。
+        target_duration_ms: 用户当前目标时长，单位毫秒。
+        narrative: 用户当前选择或输入的叙事方式。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用项目全部视频。
+
+    返回:
+        模型生成并通过严格校验的创作建议及参考候选数量。
+
+    异常:
+        ValueError: 输入、项目转录或文本模型不可用时抛出。
+        ModelGatewayError: 模型调用或结构化响应校验失败时抛出。
+    """
+    if not theme.strip() or not narrative.strip():
+        raise ValueError("主题和叙事方式不能为空")
+    _, _, _, _, passages = _load_logical_context(
+        project_id, requirement, target_duration_ms, 15000, selected_material_ids
+    )
+    gateway, denial = _create_model_gateway()
+    if gateway is None:
+        raise ValueError(f"AI素材建议不可用: {denial or '模型网关未配置'}")
+    excerpts: list[dict] = []
+    character_count = 0
+    for passage in deduplicate_passages(passages).passages:
+        if len(excerpts) >= 80 or character_count + len(passage.text) > 12000:
+            break
+        excerpts.append(
+            {
+                "id": passage.id,
+                "text": passage.text,
+                "duration_ms": passage.duration_ms,
+            }
+        )
+        character_count += len(passage.text)
+    if not excerpts:
+        raise ValueError("没有可供AI建议使用的可信字幕摘录")
+    started = monotonic()
+    try:
+        suggestion = gateway.suggest_creation(
+            requirement.strip(),
+            {
+                "theme": theme.strip(),
+                "target_duration_ms": target_duration_ms,
+                "narrative": narrative.strip(),
+            },
+            excerpts,
+        )
+    except Exception as error:
+        _record_model_call(
+            "creation_suggestion",
+            "failed",
+            started,
+            project_id=project_id,
+            error=error,
+            candidate_count=len(excerpts),
+        )
+        raise
+    model_call = _record_model_call(
+        "creation_suggestion",
+        "succeeded",
+        started,
+        project_id=project_id,
+        candidate_count=len(excerpts),
+    )
+    return {
+        **suggestion,
+        "source_candidate_count": len(excerpts),
+        "model_call": model_call,
+    }
+
+
+@mcp.tool()
+def edit_create_from_logical_plan(plan_id: str) -> dict:
+    """确认持久化叙事方案后，以相同可信转录创建可编辑剪辑。
+
+    参数:
+        plan_id: 用户已经确认的叙事方案ID。
+
+    返回:
+        包含视频轨、字幕轨和选段证据的新剪辑记录。
+
+    异常:
+        ValueError: 方案不存在、已确认或候选转录发生变化时抛出。
+        OSError: 项目、转录、方案或剪辑记录无法读写时抛出。
+    """
+    record = _read("narrative_plans", plan_id)
+    project_id = record.get("project_id")
+    if not isinstance(project_id, str):
+        raise ValueError("叙事方案项目归属不可信")
+    if record.get("status") != "awaiting_confirmation":
+        raise ValueError("叙事方案已经确认或状态不可用")
+    project, materials_dir, material_by_id, sentences, passages = _load_logical_context(
+        project_id,
+        record.get("requirement", ""),
+        record.get("target_duration_ms", 0),
+        record.get("max_passage_duration_ms", 0),
+        record.get("selected_material_ids"),
+    )
+    if record.get("candidate_fingerprint") != _logical_candidate_fingerprint(passages):
+        raise ValueError("素材转录在叙事确认前发生变化，请重新生成方案")
+    plan = LogicalEditPlan.model_validate(record.get("logical_plan"))
+    edit = _create_logical_edit_record(
+        project,
+        materials_dir,
+        material_by_id,
+        sentences,
+        passages,
+        plan,
+        record["planning_method"],
+        record.get("fallback_reason"),
+        narrative_plan_id=plan_id,
+    )
+    record.update(status="confirmed", edit_id=edit["id"], updated_at=_now())
+    _write("narrative_plans", record)
+    return edit
+
+
+@mcp.tool()
+def edit_create_logical(
+    project_id: str,
+    requirement: str,
+    target_duration_ms: int = 60000,
+    max_passage_duration_ms: int = 15000,
+    require_model: bool | None = None,
+    selected_material_ids: list[str] | None = None,
+) -> dict:
+    """兼容旧调用，一次完成叙事规划和逻辑口播粗剪创建。
+
+    参数:
+        project_id: 剪辑所属项目 ID。
+        requirement: 用户的自然语言成片需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        max_passage_duration_ms: 单个候选自然段的最大源时间跨度，单位毫秒。
+        require_model: 是否强制使用AI；为空时读取桌面模型策略。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用项目全部视频。
+
+    返回:
+        包含视频轨、字幕轨、叙事计划和选择证据的新剪辑记录。
+
+    异常:
+        ValueError: 项目、转录、模型策略或叙事结果不可信时抛出。
+        OSError: 项目、素材或剪辑记录无法读写时抛出。
+    """
+    project, materials_dir, material_by_id, sentences, passages = _load_logical_context(
+        project_id,
+        requirement,
+        target_duration_ms,
+        max_passage_duration_ms,
+        selected_material_ids,
+    )
+    plan, planning_method, fallback_reason, _ = _build_logical_plan(
+        passages,
+        requirement.strip(),
+        target_duration_ms,
+        require_model,
+        project_id=project_id,
+    )
+    return _create_logical_edit_record(
+        project,
+        materials_dir,
+        material_by_id,
+        sentences,
+        passages,
+        plan,
+        planning_method,
+        fallback_reason,
+    )
+
+
+def _load_logical_context(
+    project_id: str,
+    requirement: str,
+    target_duration_ms: int,
+    max_passage_duration_ms: int,
+    selected_material_ids: list[str] | None = None,
+) -> tuple[dict, Path, dict[str, dict], list, list[SpeechPassage]]:
+    """加载并校验逻辑口播规划所需的项目、素材、完整句和候选段落。
+
+    参数:
+        project_id: 逻辑口播所属项目ID。
+        requirement: 用户自然语言需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        max_passage_duration_ms: 单个候选段落最大时长，单位毫秒。
+        selected_material_ids: 本次创作允许使用的素材ID；为空时使用全部视频。
+
+    返回:
+        项目、素材目录、素材索引、完整句和候选段落。
+
+    异常:
+        ValueError: 项目、参数、转录归属或时间边界不可信时抛出。
+    """
+    project = _authorized_project(project_id)
+    if not requirement.strip():
+        raise ValueError("requirement 不能为空")
+    if target_duration_ms <= 0 or max_passage_duration_ms <= 0:
+        raise ValueError("目标时长和候选段落时长必须大于零")
+    material_index = _read("materials", project_id)
+    materials_dir = Path(project["materials_dir"])
+    material_by_id = {
+        item["id"]: item
+        for item in material_index["materials"]
+        if Path(item["path"]).suffix.lower() in VIDEO_EXTENSIONS
+    }
+    if selected_material_ids is not None:
+        if (
+            not isinstance(selected_material_ids, list)
+            or not selected_material_ids
+            or any(
+                not isinstance(material_id, str) or not material_id
+                for material_id in selected_material_ids
+            )
+        ):
+            raise ValueError("selected_material_ids 必须是非空素材ID数组")
+        selected = set(selected_material_ids)
+        unknown = selected - material_by_id.keys()
+        if unknown:
+            raise ValueError("本次创作选择包含不属于当前项目的素材")
+        material_by_id = {
+            material_id: material
+            for material_id, material in material_by_id.items()
+            if material_id in selected
+        }
+    sentences = []
+    for material_id, material in material_by_id.items():
+        try:
+            record = _read("material_transcripts", material_id)
+        except ValueError:
+            continue
+        if (
+            record.get("id") != material_id
+            or record.get("material_id") != material_id
+            or record.get("project_id") != project_id
+        ):
+            raise ValueError(f"素材转录记录归属已被篡改: {material_id}")
+        duration_ms = material.get("duration_ms")
+        spans = _trusted_transcript_spans(record, duration_ms, material_id)
+        spans = _apply_transcript_corrections(project_id, material_id, spans)
+        sentences.extend(build_speech_sentences(material_id, spans))
+    if not sentences:
+        raise ValueError("当前项目没有可靠的逐句转录，无法创建逻辑口播剪辑")
+    passages = build_speech_passages(sentences, max_passage_duration_ms)
+    return project, materials_dir, material_by_id, sentences, passages
+
+
+def _build_logical_plan(
+    passages: list[SpeechPassage],
+    requirement: str,
+    target_duration_ms: int,
+    require_model: bool | None,
+    *,
+    project_id: str,
+    previous_passage_ids: list[str] | None = None,
+    variation_index: int = 0,
+) -> tuple[LogicalEditPlan, str, str | None, dict]:
+    """按模型策略生成逻辑叙事计划，并在允许时提供确定性降级。
+
+    参数:
+        passages: 已完成完整句保护的候选段落。
+        requirement: 用户自然语言需求。
+        target_duration_ms: 目标成片时长，单位毫秒。
+        require_model: 是否强制使用AI；为空时读取桌面环境策略。
+        project_id: 用于脱敏调用审计的项目ID。
+        previous_passage_ids: 上一版方案已选择的可信候选ID。
+        variation_index: 从零开始的方案序号。
+
+    返回:
+        叙事计划、规划方式、可选降级原因和脱敏模型调用审计。
+
+    异常:
+        ValueError: AI被强制要求但未配置或调用失败时抛出。
+    """
+    ai_required = (
+        require_model
+        if require_model is not None
+        else os.environ.get("VIDEO_AGENT_REQUIRE_AI_NARRATIVE") == "1"
+    )
+    try:
+        gateway, model_denial = _create_model_gateway()
+    except Exception as error:
+        gateway, model_denial = (
+            None,
+            f"{type(error).__name__}: {_safe_error_message(error)}",
+        )
+    if gateway is not None:
+        started = monotonic()
+        try:
+            plan = _model_logical_plan(
+                passages,
+                requirement.strip(),
+                target_duration_ms,
+                gateway,
+                previous_passage_ids,
+                variation_index,
+            )
+            planning_method = "model_narrative"
+            fallback_reason = None
+            model_call = _record_model_call(
+                "narrative_plan",
+                "succeeded",
+                started,
+                project_id=project_id,
+                candidate_count=len(passages),
+            )
+        except Exception as error:
+            model_call = _record_model_call(
+                "narrative_plan",
+                "failed",
+                started,
+                project_id=project_id,
+                error=error,
+                candidate_count=len(passages),
+            )
+            if ai_required:
+                raise ValueError(
+                    f"AI叙事规划失败，已禁止规则降级: {_safe_error_message(error)}"
+                ) from error
+            plan = build_deterministic_narrative_plan(
+                passages,
+                requirement.strip(),
+                target_duration_ms,
+                previous_passage_ids,
+            )
+            planning_method = "deterministic_fallback"
+            fallback_reason = f"{type(error).__name__}: {_safe_error_message(error)}"
+    else:
+        model_call = _record_model_call(
+            "narrative_plan",
+            "unavailable",
+            monotonic(),
+            project_id=project_id,
+            detail=model_denial or "模型网关未配置",
+            candidate_count=len(passages),
+        )
+        if ai_required:
+            raise ValueError(f"AI叙事规划不可用: {model_denial or '模型网关未配置'}")
+        plan = build_deterministic_narrative_plan(
+            passages,
+            requirement.strip(),
+            target_duration_ms,
+            previous_passage_ids,
+        )
+        planning_method = "deterministic_fallback"
+        fallback_reason = model_denial or "模型网关未配置"
+    return plan, planning_method, fallback_reason, model_call
+
+
+def _record_model_call(
+    operation: str,
+    status: str,
+    started: float,
+    *,
+    project_id: str | None = None,
+    error: Exception | None = None,
+    detail: str | None = None,
+    candidate_count: int | None = None,
+) -> dict:
+    """持久化不包含提示词、字幕和凭据的模型调用审计。
+
+    参数:
+        operation: 模型调用业务类型。
+        status: succeeded、failed或unavailable。
+        started: 使用单调时钟记录的调用开始时间。
+        project_id: 可选的关联项目ID。
+        error: 可选的模型调用异常。
+        detail: 可选的不可用原因。
+        candidate_count: 可选的可信候选数量。
+
+    返回:
+        已持久化的脱敏审计记录。
+    """
+    record = {
+        "id": f"model_call_{uuid4().hex}",
+        "operation": operation,
+        "status": status,
+        "project_id": project_id,
+        "model": os.environ.get("VIDEO_AGENT_MODEL", "") or None,
+        "elapsed_ms": max(0, round((monotonic() - started) * 1000)),
+        "candidate_count": candidate_count,
+        "detail": (
+            f"{type(error).__name__}: {_safe_error_message(error)}"
+            if error is not None
+            else detail
+        ),
+        "created_at": _now(),
+    }
+    return _write("model_calls", record)
+
+
+def _logical_candidate_fingerprint(passages: list[SpeechPassage]) -> str:
+    """计算候选段落内容与边界指纹，防止确认时使用变化后的转录。
+
+    参数:
+        passages: 待绑定的完整句候选段落。
+
+    返回:
+        覆盖候选ID、原文和时间边界的SHA-256十六进制摘要。
+    """
+    payload = "\n".join(
+        f"{item.id}|{item.material_id}|{item.start_ms}|{item.end_ms}|{item.text}"
+        for item in passages
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _create_logical_edit_record(
+    project: dict,
+    materials_dir: Path,
+    material_by_id: dict[str, dict],
+    sentences: list,
+    passages: list[SpeechPassage],
+    plan: LogicalEditPlan,
+    planning_method: str,
+    fallback_reason: str | None,
+    narrative_plan_id: str | None = None,
+) -> dict:
+    """把已校验叙事计划转换为同步视频、原声和字幕时间线。
+
+    参数:
+        project: 已授权项目记录。
+        materials_dir: 已授权素材根目录。
+        material_by_id: 可信视频素材索引。
+        sentences: 可信完整句列表。
+        passages: 可信候选段落列表。
+        plan: 已通过模型协议或确定性规则校验的叙事计划。
+        planning_method: 本次使用的规划方式。
+        fallback_reason: 可选的模型降级原因。
+        narrative_plan_id: 可选的用户确认叙事方案ID。
+
+    返回:
+        已持久化的逻辑剪辑记录。
+
+    异常:
+        ValueError: 计划没有选择候选或素材视频流缺失时抛出。
+    """
+    passage_by_id = {item.id: item for item in passages}
+    sentence_by_id = {item.id: item for item in sentences}
+    video_clips, subtitle_clips, evidence = [], [], []
+    timeline_start_ms = 0
+    for index, slot in enumerate(plan.slots, start=1):
+        passage = passage_by_id[slot.passage_id]
+        material = material_by_id[passage.material_id]
+        source = _require_within(Path(material["path"]), materials_dir, must_exist=True)
+        video_clips.append(
+            Clip(
+                id=f"clip-{index}",
+                source=source,
+                source_start_ms=passage.start_ms,
+                source_duration_ms=passage.duration_ms,
+                timeline_start_ms=timeline_start_ms,
+                duration_ms=passage.duration_ms,
+                include_source_audio=any(
+                    stream["type"] == "audio" for stream in material["streams"]
+                ),
+            )
+        )
+        for sentence_index, sentence_id in enumerate(passage.sentence_ids, start=1):
+            sentence = sentence_by_id[sentence_id]
+            subtitle_clips.append(
+                Clip(
+                    id=f"subtitle-{index}-{sentence_index}",
+                    text=sentence.text,
+                    timeline_start_ms=(
+                        timeline_start_ms + sentence.start_ms - passage.start_ms
+                    ),
+                    duration_ms=sentence.duration_ms,
+                )
+            )
+        evidence.append(
+            {
+                "passage_id": passage.id,
+                "material_id": passage.material_id,
+                "start_ms": passage.start_ms,
+                "end_ms": passage.end_ms,
+                "sentence_ids": list(passage.sentence_ids),
+                "role": slot.role.value,
+                "reason": slot.reason,
+            }
+        )
+        timeline_start_ms += passage.duration_ms
+    if not video_clips:
+        raise ValueError("逻辑规划没有选出可用的完整句候选")
+    first_material = material_by_id[passage_by_id[plan.slots[0].passage_id].material_id]
+    first_stream = next(
+        item for item in first_material["streams"] if item["type"] == "video"
+    )
+    timeline = Timeline(
+        id=f"timeline_{uuid4().hex}",
+        canvas=Canvas(
+            width=first_stream.get("width") or 1920,
+            height=first_stream.get("height") or 1080,
+            fps=30,
+        ),
+        tracks=[
+            Track(id="video-main", type=TrackType.VIDEO, clips=video_clips),
+            Track(id="subtitle-main", type=TrackType.SUBTITLE, clips=subtitle_clips),
+        ],
+    )
+    edit = {
+        "id": f"edit_{uuid4().hex}",
+        "project_id": project["id"],
+        "requirement": plan.requirement,
+        "narrative_plan_id": narrative_plan_id,
+        "planning_method": planning_method,
+        "fallback_reason": fallback_reason,
+        "logical_plan": plan.model_dump(mode="json"),
+        "selection_evidence": evidence,
+        "timeline": timeline.model_dump(mode="json"),
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    _write("edit_authorizations", {"id": edit["id"], "project_id": project["id"]})
+    return _write("edits", edit)
+
+
+@mcp.tool()
+def edit_revise(edit_id: str, reason: str, operations: list[dict]) -> dict:
+    """使用受控结构化操作创建新的剪辑修订版本。
+
+    参数:
+        edit_id: 待修订的原剪辑 ID。
+        reason: 用户提出本次修改的自然语言原因。
+        operations: 删除、调序、裁剪或可信片段替换操作列表。
+
+    返回:
+        保留原剪辑并新建的修订剪辑记录。
+
+    异常:
+        ValueError: 原剪辑、素材索引、修订操作、裁剪范围或替换片段不可信时抛出。
+        OSError: 项目、素材、片段或剪辑记录无法读写时抛出。
+    """
+    original, project = _authorized_edit(edit_id)
+    normalized_reason = reason.strip()
+    if not normalized_reason:
+        raise ValueError("剪辑修订原因不能为空")
+    parsed = parse_revision_operations(operations)
+    material_index = _read("materials", project["id"])
+    if material_index.get("id") != project["id"]:
+        raise ValueError(f"素材索引项目归属已被篡改: {project['id']}")
+    materials_dir = Path(project["materials_dir"])
+    materials_by_id: dict[str, dict] = {}
+    materials_by_path: dict[Path, dict] = {}
+    for material in material_index.get("materials", []):
+        source = _require_within(Path(material["path"]), materials_dir, must_exist=True)
+        relative_path = source.relative_to(materials_dir.resolve()).as_posix()
+        material_id = material.get("id")
+        duration_ms = material.get("duration_ms")
+        if (
+            not isinstance(material_id, str)
+            or not isinstance(duration_ms, int)
+            or duration_ms <= 0
+            or material.get("relative_path") != relative_path
+            or material_id != _material_id(project["id"], relative_path)
+            or material_id in materials_by_id
+        ):
+            raise ValueError(f"素材索引记录已被篡改: {material_id}")
+        materials_by_id[material_id] = material
+        materials_by_path[source] = material
+
+    timeline = Timeline.model_validate(original["timeline"])
+    for operation in parsed:
+        if operation.operation != "trim":
+            continue
+        clip = next(
+            (
+                item
+                for track in timeline.tracks
+                for item in track.clips
+                if item.id == operation.clip_id
+            ),
+            None,
+        )
+        if clip is None or clip.source is None:
+            continue
+        material = materials_by_path.get(Path(clip.source).resolve())
+        source_start_ms = (
+            operation.source_start_ms
+            if operation.source_start_ms is not None
+            else clip.source_start_ms
+        )
+        if (
+            material is None
+            or source_start_ms + operation.duration_ms > material["duration_ms"]
+        ):
+            raise ValueError(f"修订裁剪范围越过可信素材时长: {operation.clip_id}")
+
+    replacement_clips = {}
+    for segment in _trusted_project_segments(
+        project["id"], list(materials_by_id.values())
+    ):
+        material = materials_by_id[segment["material_id"]]
+        duration_ms = segment["end_ms"] - segment["start_ms"]
+        replacement_clips[segment["id"]] = Clip(
+            id=f"replacement-{segment['id']}",
+            source=Path(material["path"]),
+            source_start_ms=segment["start_ms"],
+            source_duration_ms=duration_ms,
+            timeline_start_ms=0,
+            duration_ms=duration_ms,
+            include_source_audio=any(
+                stream["type"] == "audio" for stream in material["streams"]
+            ),
+        )
+
+    revised_timeline = revise_video_timeline(
+        timeline,
+        parsed,
+        replacement_clips,
+        f"timeline_{uuid4().hex}",
+    )
+    revised_id = f"edit_{uuid4().hex}"
+    revised = {
+        **original,
+        "id": revised_id,
+        "parent_edit_id": edit_id,
+        "revision_reason": normalized_reason,
+        "revision_operations": [item.model_dump(mode="json") for item in parsed],
+        "timeline": revised_timeline.model_dump(mode="json"),
+        "created_at": _now(),
+        "updated_at": _now(),
+    }
+    _write(
+        "edit_authorizations",
+        {"id": revised_id, "project_id": original["project_id"]},
+    )
+    return _write("edits", revised)
 
 
 @mcp.tool()
@@ -2296,4 +3932,5 @@ def task_cancel(task_id: str) -> dict:
 
 def main() -> None:
     """通过标准输入输出启动 Video Agent MCP Server。"""
+    apply_desktop_environment()
     mcp.run(transport="stdio")

@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from video_agent.adapters.ffmpeg.preview import _seconds, _write_srt
+from video_agent.runtime import resolve_executable
 from video_agent.timeline import Clip, Timeline, TrackType
 
 
@@ -23,7 +24,7 @@ def _run_ffmpeg(arguments: list[str]) -> None:
     异常:
         ImportPackageError: FFmpeg 不可用或执行失败时抛出。
     """
-    ffmpeg = shutil.which("ffmpeg")
+    ffmpeg = resolve_executable("ffmpeg")
     if not ffmpeg:
         raise ImportPackageError("未找到 ffmpeg")
     result = subprocess.run(
@@ -108,13 +109,15 @@ def _prepare_import_package(timeline: Timeline, video_clips: list[Clip], output:
     """
     video_dir = output / "video"
     video_dir.mkdir()
+    audio_dir = output / "audio"
 
     manifest: dict[str, object] = {
-        "version": "1.0",
+        "version": "2.0",
         "timeline_id": timeline.id,
         "canvas": timeline.canvas.model_dump(),
         "duration_ms": timeline.duration_ms,
         "video_clips": [],
+        "source_audio_clips": [],
     }
     for index, clip in enumerate(video_clips, 1):
         if clip.source is None or not clip.source.is_file():
@@ -167,21 +170,60 @@ def _prepare_import_package(timeline: Timeline, video_clips: list[Clip], output:
     manifest["base_video"] = {"file": base_video.name, "timeline_start_ms": 0}
 
     audio_clips = [clip for track in timeline.tracks if track.type == TrackType.AUDIO for clip in track.clips]
+    source_audio_clips = [clip for clip in video_clips if clip.include_source_audio]
+    if source_audio_clips:
+        audio_dir.mkdir()
+        for index, clip in enumerate(source_audio_clips, 1):
+            target = audio_dir / f"{index:03}-{clip.id}-source.wav"
+            # 独立提取每个视频片段原声，保证剪映中仍可按片段同步调整。
+            _run_ffmpeg(
+                [
+                    "-ss",
+                    _seconds(clip.source_start_ms),
+                    "-i",
+                    str(clip.source),
+                    "-t",
+                    _seconds(clip.duration_ms),
+                    "-vn",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-filter:a",
+                    f"volume={clip.volume}",
+                    "-y",
+                    str(target),
+                ]
+            )
+            manifest["source_audio_clips"].append(
+                {
+                    "id": f"{clip.id}-source-audio",
+                    "video_clip_id": clip.id,
+                    "file": target.relative_to(output).as_posix(),
+                    "timeline_start_ms": clip.timeline_start_ms,
+                    "duration_ms": clip.duration_ms,
+                }
+            )
+
     if audio_clips:
         target = output / "background-audio.wav"
         command, filters = [], []
-        for index, clip in enumerate(audio_clips):
+        audio_outputs = []
+        for clip in audio_clips:
             if clip.source is None or not clip.source.is_file():
                 raise ImportPackageError(f"音频素材不存在: {clip.source}")
+            index = len(command) // 2
             command += ["-i", str(clip.source)]
             filters.append(
                 f"[{index}:a]atrim=start={_seconds(clip.source_start_ms)}:"
                 f"end={_seconds(clip.source_start_ms + clip.duration_ms)},"
                 f"asetpts=PTS-STARTPTS,volume={clip.volume},adelay={clip.timeline_start_ms}:all=1[a{index}]"
             )
+            audio_outputs.append(f"[a{index}]")
         filters.append(
-            "".join(f"[a{index}]" for index in range(len(audio_clips)))
-            + f"amix=inputs={len(audio_clips)}:duration=longest,atrim=duration={_seconds(timeline.duration_ms)}[audio]"
+            "".join(audio_outputs)
+            + f"amix=inputs={len(audio_outputs)}:duration=longest,"
+            f"atrim=duration={_seconds(timeline.duration_ms)}[audio]"
         )
         _run_ffmpeg([*command, "-filter_complex", ";".join(filters), "-map", "[audio]", "-y", str(target)])
         manifest["audio"] = {"file": target.name, "timeline_start_ms": 0}

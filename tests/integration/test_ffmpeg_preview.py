@@ -55,6 +55,34 @@ def _create_audio(path: Path) -> None:
     )
 
 
+def _create_video_with_audio(path: Path) -> None:
+    """创建包含原声的测试视频。
+
+    参数:
+        path: 测试视频输出路径。
+    """
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=green:s=320x240:d=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:duration=1",
+            "-shortest",
+            "-y",
+            str(path),
+        ],
+        check=True,
+        timeout=30,
+    )
+
+
 def test_render_two_clip_preview(tmp_path: Path) -> None:
     """验证两个视频片段能够渲染为连续预览。
 
@@ -120,5 +148,40 @@ def test_render_preview_with_audio_and_subtitle(tmp_path: Path) -> None:
     info = probe_media(output)
 
     assert output.is_file()
+    assert {stream.type for stream in info.streams} == {"video", "audio"}
+    assert 900 <= (info.duration_ms or 0) <= 1100
+
+
+def test_render_preview_preserves_video_source_audio(tmp_path: Path) -> None:
+    """验证视频片段启用原声后预览包含同步音频流。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+    """
+    video, output = tmp_path / "source.mp4", tmp_path / "preview.mp4"
+    _create_video_with_audio(video)
+    timeline = Timeline(
+        id="source-audio-test",
+        canvas=Canvas(width=320, height=240, fps=25),
+        tracks=[
+            Track(
+                id="video-main",
+                type=TrackType.VIDEO,
+                clips=[
+                    Clip(
+                        id="video",
+                        source=video,
+                        timeline_start_ms=0,
+                        duration_ms=1000,
+                        include_source_audio=True,
+                    )
+                ],
+            )
+        ],
+    )
+
+    render_preview(timeline, output)
+    info = probe_media(output)
+
     assert {stream.type for stream in info.streams} == {"video", "audio"}
     assert 900 <= (info.duration_ms or 0) <= 1100

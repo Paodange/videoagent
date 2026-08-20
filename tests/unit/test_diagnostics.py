@@ -9,7 +9,6 @@ from typer.testing import CliRunner
 
 from video_agent.cli import app
 from video_agent import diagnostics as diagnostics_mod
-from video_agent.adapters.jianying.version import JianyingVersionInfo
 from video_agent.diagnostics import collect_diagnostics, doctor_report
 
 
@@ -107,12 +106,6 @@ def test_doctor_report_includes_jianying_version_fields(tmp_path, monkeypatch):
         tmp_path: pytest 提供的临时目录。
         monkeypatch: pytest 提供的运行时替换工具。
     """
-    mock_info = JianyingVersionInfo(
-        version=(10, 7, 0),
-        encrypted_drafts=True,
-        detection_method="executable",
-        executable_path=None,
-    )
     monkeypatch.setattr(diagnostics_mod, "_build_jianying_section", lambda: {
         "platform_supported": True,
         "automation_available": False,

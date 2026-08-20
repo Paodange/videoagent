@@ -3,7 +3,7 @@
 > 适用版本：当前源码运行版  
 > 运行平台：Windows  
 > 推荐宿主：Cherry Studio  
-> 当前没有 Windows 安装包，使用前需要安装 Python 3.12、`uv`、FFmpeg 和 FFprobe。
+> 已提供 Windows 安装包；源码开发仍需要 Python 3.12、`uv`、FFmpeg 和 FFprobe。
 
 ## 1. 当前已经完成的功能
 
@@ -26,6 +26,9 @@
 - 可选使用 OpenAI-compatible 文本模型进行整素材语义排序。
 - 模型不可用或结果不合法时，自动回退到本地关键词排序。
 - 保存选材分数、原因、命中关键词和降级原因。
+- 支持对单视频轨粗剪执行删除、调序、裁剪和可信片段替换；修订生成新剪辑并保留原版本。
+- 新增普通话单人口播逻辑粗剪：保护完整句、确定性去重、叙事槽位规划、素材不足提示和最终字幕时间映射。
+- 逻辑粗剪要求素材分析已保存可靠逐句转录；模型不可用时按原始可信顺序保守降级，不伪造台词。
 - 使用 FFmpeg 渲染剪辑预览。
 
 ### 1.3 个人风格学习
@@ -47,7 +50,7 @@
 ### 1.4 剪映接入
 
 - 从统一时间线生成剪映导入包。
-- 导入包可包含标准化视频、背景音频和 SRT 字幕。
+- 2.0 导入包可包含独立视频片段、逐片段原声和 SRT 字幕；传统背景音频仍兼容。
 - 支持通过 UI 自动化完成：
   - 打开指定剪映草稿。
   - 导入媒体和字幕。
@@ -68,8 +71,7 @@
 
 ## 2. 尚未完成的功能
 
-- Windows 安装包、自动升级和卸载流程。
-- 图形化首次配置向导。
+- 自动升级流程。
 - API Key 的 Windows Credential Manager 安全存储。
 - 向量检索和模型语义片段检索。
 - 自动发布到视频平台。
@@ -81,7 +83,9 @@
 
 ## 3. 安装与自检
 
-在 PowerShell 中执行：
+普通用户直接运行 `SuperAgent-Setup-0.1.0.exe`，按首次配置向导选择素材目录、输出目录和可选模型。安装包已内置 FFmpeg、FFprobe、剪映 UI 自动化和 faster-whisper 运行环境，详细步骤见 [SuperAgent Windows 安装说明](windows-installation.md)。
+
+源码开发时，在 PowerShell 中执行：
 
 ```powershell
 cd C:\Project\SuperAgent
@@ -126,7 +130,7 @@ uv run video-agent doctor --json
 }
 ```
 
-修改配置后，重启或重新连接 Cherry Studio 中的 `video-agent` MCP Server。正常情况下可以看到 17 个工具。
+修改配置后，重启或重新连接 Cherry Studio 中的 `video-agent` MCP Server。正常情况下可以看到 19 个工具。
 
 ### 4.2 最短可用流程
 
@@ -140,8 +144,10 @@ uv run video-agent doctor --json
 2. `project_scan_materials`
 3. `task_get_status`
 4. `edit_create`
-5. `edit_render_preview`
-6. `task_get_status`
+5. `edit_create_logical`
+6. `edit_revise`
+6. `edit_render_preview`
+7. `task_get_status`
 
 扫描和渲染是异步任务。工具返回 `task_id` 后，需要使用 `task_get_status` 等待状态变为 `completed`。
 
@@ -155,7 +161,9 @@ uv run video-agent doctor --json
 4. `project_get_analysis_report`：查看能力状态、失败和限制。
 5. `material_search`：搜索相关素材片段。
 6. `edit_create`：根据自然语言需求创建片段级剪辑。
-7. `edit_render_preview`：渲染预览。
+7. `edit_create_logical`：使用逐句转录创建完整句保护、去重并带字幕轨的逻辑口播剪辑。
+8. `edit_revise`：根据预览反馈删除、调序、裁剪或替换片段。
+8. `edit_render_preview`：渲染修订后的预览。
 
 `project_analyze_materials` 的常用参数：
 
@@ -343,6 +351,8 @@ uv run video-agent --help
 | `style_revise` | 修订或禁用风格规则 |
 | `material_search` | 搜索可信素材片段 |
 | `edit_create` | 创建基础或风格化剪辑 |
+| `edit_create_logical` | 创建完整句保护、去重、叙事规划和字幕同步的普通话口播剪辑 |
+| `edit_revise` | 创建保留原版本的受控剪辑修订 |
 | `edit_render_preview` | 异步渲染预览 |
 | `edit_export_jianying` | 生成剪映导入包 |
 | `task_get_status` | 查询异步任务 |
@@ -350,7 +360,7 @@ uv run video-agent --help
 
 ## 9. 使用注意事项
 
-- 当前是源码运行版，适合开发验证和受控试用，不适合直接分发给普通用户。
+- Windows 安装版适合首批受控试用；正式公开分发前仍需代码签名和更多干净环境验证。
 - 保持素材和输出目录稳定；创建项目后移动素材可能导致任务失败。
 - Windows 锁屏时，剪映 UI 自动化无法继续操作。
 - 剪映 UI 自动化可能受剪映版本、窗口大小和显示缩放影响。
@@ -363,6 +373,7 @@ uv run video-agent --help
 
 - M2、M3、M4 核心闭环已经完成。
 - M5 已完成试用目录权限、云模型授权、敏感信息脱敏、环境诊断、数据库备份和恢复基础。
-- 当前自动化测试基线：`199 passed, 3 skipped`。
-- Cherry Studio `1.9.11` 已完成 M2 基础闭环真实宿主验收；新增 M3、M4 工具已完成协议级与自动化测试，但尚未完成完整 Cherry Studio 真实宿主逐工具验收。
-- 尚未提供 Windows 安装程序。
+- 当前自动化测试基线：`241 passed, 3 skipped`。
+- Cherry Studio `1.9.11` 已完成包含素材分析、粗剪修订、预览和剪映导入包生成的完整粗剪闭环真实宿主验收。
+- `edit_create_logical` 与剪映 2.0 可编辑导入包已完成自动化测试，尚未完成 Cherry Studio 与真实剪映 10.7 多片段桌面验收。
+- 已完成 Windows 安装程序、首次配置向导、内置 FFmpeg 和安装/卸载冒烟验证。

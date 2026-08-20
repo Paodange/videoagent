@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import asdict, is_dataclass
-from datetime import UTC, datetime
 import hashlib
 import json
 import os
-from pathlib import Path
 import time
+from contextlib import contextmanager
+from dataclasses import asdict, is_dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Callable, Iterator
 
 from video_agent.adapters.jianying.ui_automation import (
@@ -101,14 +101,16 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _load_manifest(package: Path) -> tuple[list[Path], Path | None, list[Path]]:
+def _load_manifest(
+    package: Path,
+) -> tuple[list[Path], Path | None, list[Path], dict[str, int]]:
     """读取并校验剪映导入包清单。
 
     参数:
         package: 剪映导入包目录。
 
     返回:
-        待导入媒体路径、可选字幕路径及全部指纹文件。
+        待导入媒体路径、可选字幕路径、全部指纹文件及可编辑组装参数。
 
     异常:
         JianyingTaskError: 清单缺失、格式错误或引用包外文件时抛出。
@@ -116,15 +118,32 @@ def _load_manifest(package: Path) -> tuple[list[Path], Path | None, list[Path]]:
     manifest_path = package / "manifest.json"
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        media = [package / manifest["base_video"]["file"]]
-        if audio := manifest.get("audio"):
-            media.append(package / audio["file"])
+        assembly: dict[str, int] = {}
+        if manifest.get("version") == "2.0":
+            video_items = manifest["video_clips"]
+            source_audio_items = manifest.get("source_audio_clips", [])
+            if source_audio_items and manifest.get("audio"):
+                raise JianyingTaskError(
+                    "剪映 10.7 可编辑组装暂不支持同时自动放置逐片段原声和背景音频"
+                )
+            media = [package / item["file"] for item in video_items]
+            media.extend(package / item["file"] for item in source_audio_items)
+            if audio := manifest.get("audio"):
+                media.append(package / audio["file"])
+            assembly = {
+                "video_clip_count": len(video_items),
+                "audio_clip_count": len(source_audio_items) + int(bool(manifest.get("audio"))),
+            }
+        else:
+            media = [package / manifest["base_video"]["file"]]
+            if audio := manifest.get("audio"):
+                media.append(package / audio["file"])
         subtitle = package / manifest["subtitle"]["file"] if manifest.get("subtitle") else None
         referenced = [*media, *([subtitle] if subtitle else [])]
         # 清单路径只允许引用导入包内部文件，避免自动化误导入任意路径。
         if any(not path.resolve().is_relative_to(package) or not path.is_file() for path in referenced):
             raise JianyingTaskError("导入包清单引用了缺失文件或包外路径")
-        return media, subtitle, [manifest_path, *referenced]
+        return media, subtitle, [manifest_path, *referenced], assembly
     except JianyingTaskError:
         raise
     except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
@@ -385,7 +404,7 @@ def run_jianying_import_task(
     if not project_name:
         raise JianyingTaskError("必须绑定非空目标草稿名称")
     package = package_path.resolve()
-    media, subtitle, fingerprint_paths = _load_manifest(package)
+    media, subtitle, fingerprint_paths, assembly = _load_manifest(package)
     fingerprint = _fingerprint(package, fingerprint_paths)
     state_path = package / ".jianying-task.json"
     with _task_lock(package / ".jianying-task.lock"):
@@ -413,7 +432,16 @@ def run_jianying_import_task(
         steps: list[tuple[str, Callable[[], object]]] = [("import_media", lambda: import_jianying_media(media))]
         if subtitle:
             steps.append(("import_subtitle", lambda: import_jianying_subtitle(subtitle)))
-        steps.append(("assemble_timeline", assemble_jianying_timeline))
+        steps.append(
+            (
+                "assemble_timeline",
+                (
+                    lambda: assemble_jianying_timeline(**assembly)
+                    if assembly
+                    else assemble_jianying_timeline()
+                ),
+            )
+        )
         if subtitle:
             steps.append(("add_subtitle", add_jianying_subtitle_to_timeline))
         records = state["steps"]

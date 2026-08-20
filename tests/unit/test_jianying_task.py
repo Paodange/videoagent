@@ -36,6 +36,43 @@ def _create_package(path: Path, subtitle: bool = True) -> Path:
     return path
 
 
+def _create_editable_package(path: Path) -> Path:
+    """创建包含独立视频片段、逐片段原声和字幕的 2.0 导入包。
+
+    参数:
+        path: 导入包输出目录。
+
+    返回:
+        创建完成的可编辑导入包目录。
+    """
+    path.mkdir()
+    files = [
+        "video/001-first.mp4",
+        "video/002-second.mp4",
+        "audio/001-first-source.wav",
+        "audio/002-second-source.wav",
+    ]
+    for name in files:
+        target = path / name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(name.encode())
+    (path / "subtitles.srt").write_text("subtitle", encoding="utf-8")
+    manifest = {
+        "version": "2.0",
+        "video_clips": [
+            {"id": "first", "file": files[0]},
+            {"id": "second", "file": files[1]},
+        ],
+        "source_audio_clips": [
+            {"id": "first-audio", "video_clip_id": "first", "file": files[2]},
+            {"id": "second-audio", "video_clip_id": "second", "file": files[3]},
+        ],
+        "subtitle": {"file": "subtitles.srt"},
+    }
+    (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return path
+
+
 def _run(package: Path, **kwargs) -> dict[str, object]:
     """使用兼容环境和目标草稿校验器运行测试任务。
 
@@ -109,6 +146,67 @@ def test_task_resumes_after_failed_step(tmp_path: Path, monkeypatch) -> None:
     assert all(step["status"] == "completed" for step in state["steps"].values())
     assert all(step["verification"] == "unverified" for step in state["steps"].values())
     assert state["draft_postcondition"]["verification"] == "verified"
+
+
+def test_task_imports_and_assembles_editable_video_audio_clips(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证 2.0 导入包按独立视频和原声数量驱动可编辑组装。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    package = _create_editable_package(tmp_path / "package")
+    imported: list[str] = []
+    assembly: list[dict[str, int]] = []
+    monkeypatch.setattr(
+        "video_agent.adapters.jianying.task.import_jianying_media",
+        lambda files: imported.extend(path.name for path in files),
+    )
+    monkeypatch.setattr(
+        "video_agent.adapters.jianying.task.assemble_jianying_timeline",
+        lambda **kwargs: assembly.append(kwargs),
+    )
+    monkeypatch.setattr(
+        "video_agent.adapters.jianying.task.import_jianying_subtitle", lambda path: None
+    )
+    monkeypatch.setattr(
+        "video_agent.adapters.jianying.task.add_jianying_subtitle_to_timeline", lambda: None
+    )
+
+    _run(package)
+
+    assert imported == [
+        "001-first.mp4",
+        "002-second.mp4",
+        "001-first-source.wav",
+        "002-second-source.wav",
+    ]
+    assert assembly == [{"video_clip_count": 2, "audio_clip_count": 2}]
+
+
+def test_task_rejects_source_audio_and_background_mix_for_editable_package(
+    tmp_path: Path,
+) -> None:
+    """验证 2.0 可编辑组装拒绝无法可靠自动对齐的原声与背景音频组合。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+
+    异常:
+        JianyingTaskError: 清单同时包含逐片段原声和背景音频时抛出。
+    """
+    package = _create_editable_package(tmp_path / "package")
+    background = package / "background-audio.wav"
+    background.write_bytes(b"audio")
+    manifest_path = package / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["audio"] = {"file": background.name}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(JianyingTaskError, match="逐片段原声和背景音频"):
+        _run(package)
 
 
 def test_task_rejects_manifest_path_outside_package(tmp_path: Path) -> None:

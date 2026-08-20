@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
-from pathlib import Path
+
+import pytest
 
 from video_agent.mcp import server
+from video_agent.editing.speech import SpeechPassage
 from video_agent.media.probe import MediaInfo, MediaStream
 
 
@@ -37,6 +40,62 @@ class _FakeSemanticGateway:
         ]
 
 
+class _FakeNarrativeGateway:
+    """提供逻辑叙事集成测试使用的固定结构化方案。"""
+
+    calls: list[dict] = []
+
+    def __init__(self, config) -> None:
+        """初始化假叙事模型网关。
+
+        参数:
+            config: MCP Server 传入的模型配置。
+        """
+
+    def plan_narrative(
+        self,
+        requirement: str,
+        target_duration_ms: int,
+        candidates: list[dict],
+        previous_passage_ids: list[str] | None = None,
+        variation_index: int = 0,
+    ) -> dict:
+        """选择首尾候选构成开场和结论。
+
+        参数:
+            requirement: 用户成片需求。
+            target_duration_ms: 目标成片时长，单位毫秒。
+            candidates: 服务端提供的可信完整句候选。
+            previous_passage_ids: 上一版方案候选ID。
+            variation_index: 当前备选方案序号。
+
+        返回:
+            仅引用候选ID的固定叙事方案。
+        """
+        self.calls.append(
+            {
+                "previous_passage_ids": previous_passage_ids,
+                "variation_index": variation_index,
+            }
+        )
+        return {
+            "slots": [
+                {
+                    "role": "hook",
+                    "passage_id": candidates[0]["id"],
+                    "reason": "提出问题",
+                },
+                {
+                    "role": "conclusion",
+                    "passage_id": candidates[-1]["id"],
+                    "reason": "给出结论",
+                },
+            ],
+            "missing_roles": ["example"],
+            "reshoot_suggestions": ["补充一个具体案例"],
+        }
+
+
 def _fake_probe(path: Path) -> MediaInfo:
     """构造测试使用的视频探测结果。
 
@@ -51,7 +110,10 @@ def _fake_probe(path: Path) -> MediaInfo:
         size_bytes=path.stat().st_size,
         duration_ms=3000,
         format_name="mp4",
-        streams=[MediaStream(index=0, type="video", width=1920, height=1080)],
+        streams=[
+            MediaStream(index=0, type="video", width=1920, height=1080),
+            MediaStream(index=1, type="audio"),
+        ],
     )
 
 
@@ -256,12 +318,82 @@ def test_project_scan_edit_and_task_status(tmp_path: Path, monkeypatch) -> None:
     assert task["status"] == "queued"
     assert completed["status"] == "completed"
     assert completed["result"]["count"] == 1
+    assert completed["phase"] == "scan"
+    assert completed["current"] == completed["total"] == 1
     assert edit["timeline"]["tracks"][0]["clips"][0]["source"] == str(
         materials / "a.mp4"
     )
+    assert edit["timeline"]["tracks"][0]["clips"][0]["include_source_audio"] is True
     assert edit["selection_evidence"][0]["score"] == 0
     assert edit["selection_method"] == "keyword_fallback"
     assert edit["fallback_reason"] == "模型网关未配置"
+
+
+def test_project_suggest_creation_uses_trusted_passage_excerpts(monkeypatch) -> None:
+    """验证素材建议只向模型发送本地可信候选字幕。
+
+    参数:
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    passages = [
+        SpeechPassage(
+            id="passage-1",
+            material_id="material-1",
+            sentence_ids=("sentence-1",),
+            start_ms=0,
+            end_ms=3000,
+            text="我从新人逐渐成长为项目负责人。",
+        )
+    ]
+    calls = []
+
+    class SuggestionGateway:
+        """记录素材建议输入的测试模型网关。"""
+
+        def suggest_creation(
+            self, requirement: str, current: dict, transcript_excerpts: list[dict]
+        ) -> dict:
+            """返回固定建议并记录可信字幕输入。
+
+            参数:
+                requirement: 用户创作需求。
+                current: 当前创作参数。
+                transcript_excerpts: 服务端可信字幕摘录。
+
+            返回:
+                固定结构化创作建议。
+            """
+            calls.append((requirement, current, transcript_excerpts))
+            return {
+                "themes": ["团队成长"],
+                "target_duration_ms": 30000,
+                "narratives": ["故事弧线"],
+                "reason": "素材包含成长过程。",
+            }
+
+    monkeypatch.setattr(
+        server,
+        "_load_logical_context",
+        lambda *args: ({"id": "project-1"}, Path("."), {}, [], passages),
+    )
+    monkeypatch.setattr(
+        server, "_create_model_gateway", lambda: (SuggestionGateway(), None)
+    )
+
+    result = server.project_suggest_creation(
+        "project-1", "突出成长", "招聘", 20000, "故事叙述"
+    )
+
+    assert result["themes"] == ["团队成长"]
+    assert result["source_candidate_count"] == 1
+    assert result["model_call"]["status"] == "succeeded"
+    assert calls[0][2] == [
+        {
+            "id": "passage-1",
+            "text": "我从新人逐渐成长为项目负责人。",
+            "duration_ms": 3000,
+        }
+    ]
 
 
 def test_edit_create_uses_and_persists_requirement_selection(
@@ -296,6 +428,344 @@ def test_edit_create_uses_and_persists_requirement_selection(
     assert persisted["selection_evidence"] == edit["selection_evidence"]
     assert persisted["selection_method"] == "keyword_fallback"
     assert persisted["fallback_reason"] == "模型网关未配置"
+
+
+def test_edit_create_logical_builds_complete_sentence_video_and_subtitles(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证逻辑粗剪按完整句生成同步视频轨、原声和字幕轨。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    source = materials / "speech.mp4"
+    source.write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    server._write(
+        "material_transcripts",
+        {
+            "id": material["id"],
+            "project_id": project["id"],
+            "material_id": material["id"],
+            "spans": [
+                {"start_ms": 0, "end_ms": 800, "text": "为什么混剪会乱？"},
+                {"start_ms": 900, "end_ms": 1700, "text": "因为没有保护完整句。"},
+                {"start_ms": 1800, "end_ms": 2600, "text": "所以要先规划逻辑。"},
+            ],
+        },
+    )
+
+    edit = server.edit_create_logical(
+        project["id"], "解释如何让混剪更连贯", target_duration_ms=3000
+    )
+
+    tracks = {track["type"]: track for track in edit["timeline"]["tracks"]}
+    assert edit["planning_method"] == "deterministic_fallback"
+    assert [clip["source_start_ms"] for clip in tracks["video"]["clips"]] == [
+        0,
+        900,
+        1800,
+    ]
+    assert all(clip["include_source_audio"] for clip in tracks["video"]["clips"])
+    assert [clip["text"] for clip in tracks["subtitle"]["clips"]] == [
+        "为什么混剪会乱？",
+        "因为没有保护完整句。",
+        "所以要先规划逻辑。",
+    ]
+    assert [clip["timeline_start_ms"] for clip in tracks["subtitle"]["clips"]] == [
+        0,
+        800,
+        1600,
+    ]
+    assert [item["role"] for item in edit["selection_evidence"]] == [
+        "hook",
+        "point",
+        "conclusion",
+    ]
+
+
+def test_edit_create_logical_uses_only_selected_materials(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证素材篮选择会限制叙事候选和最终视频来源。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "exclude.mp4").write_bytes(b"exclude")
+    (materials / "include.mp4").write_bytes(b"include")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create(
+        "选择素材项目", str(materials), str(tmp_path / "output")
+    )
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    indexed = server._read("materials", project["id"])["materials"]
+    for material in indexed:
+        server._write(
+            "material_transcripts",
+            {
+                "id": material["id"],
+                "project_id": project["id"],
+                "material_id": material["id"],
+                "spans": [
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1000,
+                        "text": f"这是{material['relative_path']}的完整句。",
+                    }
+                ],
+            },
+        )
+    included = next(
+        item for item in indexed if item["relative_path"] == "include.mp4"
+    )
+
+    edit = server.edit_create_logical(
+        project["id"],
+        "只使用选中的素材",
+        selected_material_ids=[included["id"]],
+    )
+
+    video_track = next(
+        track for track in edit["timeline"]["tracks"] if track["type"] == "video"
+    )
+    assert {Path(clip["source"]).name for clip in video_track["clips"]} == {
+        "include.mp4"
+    }
+
+
+def test_edit_create_logical_clamps_small_transcript_end_overrun(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证识别器的极小尾部时间差会钳制到媒体结尾，明显越界仍被拒绝。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    transcript = {
+        "id": material["id"],
+        "project_id": project["id"],
+        "material_id": material["id"],
+        "spans": [{"start_ms": 0, "end_ms": 3400, "text": "这是完整的一句话。"}],
+    }
+    server._write("material_transcripts", transcript)
+
+    edit = server.edit_create_logical(project["id"], "制作逻辑口播")
+
+    tracks = {track["type"]: track for track in edit["timeline"]["tracks"]}
+    assert tracks["video"]["clips"][0]["duration_ms"] == 3000
+    assert tracks["subtitle"]["clips"][0]["duration_ms"] == 3000
+
+    transcript["spans"][0]["end_ms"] = 3600
+    server._write("material_transcripts", transcript)
+    with pytest.raises(ValueError, match="转录时间范围不可信"):
+        server.edit_create_logical(project["id"], "制作逻辑口播")
+
+
+def test_edit_create_logical_drops_small_whisper_tail_after_media_end(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证Whisper在媒体结尾后生成的轻微尾句会被丢弃而不阻塞整段素材。
+
+    参数:
+        tmp_path: pytest提供的临时目录。
+        monkeypatch: pytest提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    transcript = {
+        "id": material["id"],
+        "project_id": project["id"],
+        "material_id": material["id"],
+        "spans": [
+            {"start_ms": 0, "end_ms": 2800, "text": "这是视频内的可靠完整句。"},
+            {"start_ms": 3040, "end_ms": 5040, "text": "这是识别器生成的越界尾句。"},
+        ],
+    }
+    server._write("material_transcripts", transcript)
+
+    edit = server.edit_create_logical(project["id"], "制作逻辑口播")
+
+    subtitles = next(
+        track for track in edit["timeline"]["tracks"] if track["type"] == "subtitle"
+    )
+    assert [clip["text"] for clip in subtitles["clips"]] == ["这是视频内的可靠完整句。"]
+
+    transcript["spans"][-1]["end_ms"] = 7040
+    server._write("material_transcripts", transcript)
+    with pytest.raises(ValueError, match="转录时间范围不可信"):
+        server.edit_create_logical(project["id"], "制作逻辑口播")
+
+
+def test_edit_create_logical_requires_trusted_transcripts(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证没有逐句转录时拒绝伪造逻辑口播剪辑。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+
+    异常:
+        ValueError: 项目没有可靠逐句转录时抛出。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create(
+        "口播项目", str(materials), str(tmp_path / "output")
+    )
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+
+    with pytest.raises(ValueError, match="逐句转录"):
+        server.edit_create_logical(project["id"], "制作逻辑口播")
+
+
+def test_edit_plan_logical_waits_for_confirmation_before_creating_edit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证AI先生成含原文和理由的方案，确认后才创建视频时间线。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "question.mp4").write_bytes(b"video")
+    (materials / "answer.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("VIDEO_AGENT_MODEL_BASE_URL", "http://unused/v1")
+    monkeypatch.setenv("VIDEO_AGENT_MODEL", "fake-model")
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    monkeypatch.setattr(server, "OpenAICompatibleModelGateway", _FakeNarrativeGateway)
+    _FakeNarrativeGateway.calls = []
+    project = server.project_create("AI叙事", str(materials), str(tmp_path / "output"))
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    indexed = server._read("materials", project["id"])["materials"]
+    for index, material in enumerate(indexed):
+        server._write(
+            "material_transcripts",
+            {
+                "id": material["id"],
+                "project_id": project["id"],
+                "material_id": material["id"],
+                "spans": [
+                    {
+                        "start_ms": 0,
+                        "end_ms": 1200,
+                        "text": "为什么视频需要逻辑？"
+                        if index == 0
+                        else "因为逻辑让观点更连贯。",
+                    }
+                ],
+            },
+        )
+
+    plan = server.edit_plan_logical(
+        project["id"], "解释视频逻辑", target_duration_ms=3000, require_model=True
+    )
+
+    assert plan["status"] == "awaiting_confirmation"
+    assert plan["planning_method"] == "model_narrative"
+    assert plan["model_call"]["status"] == "succeeded"
+    assert server._read("model_calls", plan["model_call"]["id"]) == plan["model_call"]
+    assert [slot["role"] for slot in plan["slots"]] == ["hook", "conclusion"]
+    assert [slot["text"] for slot in plan["slots"]] == [
+        "为什么视频需要逻辑？",
+        "因为逻辑让观点更连贯。",
+    ]
+    assert server._list_records("edits") == []
+
+    alternative = server.edit_plan_logical(
+        project["id"],
+        "解释视频逻辑",
+        target_duration_ms=3000,
+        require_model=True,
+        previous_plan_id=plan["id"],
+    )
+
+    assert alternative["previous_plan_id"] == plan["id"]
+    assert alternative["variation_index"] == 1
+    assert _FakeNarrativeGateway.calls[-1] == {
+        "previous_passage_ids": [slot["passage_id"] for slot in plan["slots"]],
+        "variation_index": 1,
+    }
+
+    edit = server.edit_create_from_logical_plan(plan["id"])
+
+    assert edit["narrative_plan_id"] == plan["id"]
+    assert len(edit["timeline"]["tracks"][0]["clips"]) == 2
+    assert server._read("narrative_plans", plan["id"])["status"] == "confirmed"
+    with pytest.raises(ValueError, match="已经确认"):
+        server.edit_create_from_logical_plan(plan["id"])
+
+
+def test_edit_plan_logical_rejects_fallback_when_ai_is_required(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证AI必用模式在模型未配置时停止，而不是静默采用规则方案。
+
+    参数:
+        tmp_path: pytest 提供的临时目录。
+        monkeypatch: pytest 提供的运行时替换工具。
+    """
+    materials = tmp_path / "materials"
+    materials.mkdir()
+    (materials / "speech.mp4").write_bytes(b"video")
+    monkeypatch.setenv("VIDEO_AGENT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("VIDEO_AGENT_MODEL_BASE_URL", raising=False)
+    monkeypatch.delenv("VIDEO_AGENT_MODEL", raising=False)
+    monkeypatch.setattr(server, "probe_media", _fake_probe)
+    project = server.project_create("必须AI", str(materials), str(tmp_path / "output"))
+    _wait_task(server.project_scan_materials(project["id"])["id"])
+    material = server._read("materials", project["id"])["materials"][0]
+    server._write(
+        "material_transcripts",
+        {
+            "id": material["id"],
+            "project_id": project["id"],
+            "material_id": material["id"],
+            "spans": [{"start_ms": 0, "end_ms": 1200, "text": "这是完整的一句话。"}],
+        },
+    )
+
+    with pytest.raises(ValueError, match="AI叙事规划不可用"):
+        server.edit_plan_logical(project["id"], "制作口播", require_model=True)
 
 
 def test_edit_create_uses_and_persists_model_semantic_selection(
@@ -401,12 +871,20 @@ def test_server_registers_minimum_tools() -> None:
         "project_learn_style",
         "project_analyze_materials",
         "project_get_analysis_report",
+        "project_get_material_analysis_status",
+        "project_get_material_transcripts",
+        "project_update_transcript_span",
         "project_scan_materials",
+        "project_suggest_creation",
         "material_search",
         "style_get",
         "style_list",
         "style_revise",
         "edit_create",
+        "edit_create_logical",
+        "edit_plan_logical",
+        "edit_create_from_logical_plan",
+        "edit_revise",
         "edit_export_jianying",
         "edit_render_preview",
         "task_cancel",

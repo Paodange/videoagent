@@ -39,12 +39,15 @@ def _version_str(version_info: JianyingVersionInfo) -> str | None:
     return ".".join(str(v) for v in version_info.version)
 
 
-def edit_export_jianying(edit_id: str, project_name: str) -> dict:
+def edit_export_jianying(
+    edit_id: str, project_name: str, force_ui_automation: bool = False
+) -> dict:
     """为已授权剪辑生成剪映导出结果，根据检测到的版本自动选择直写或导入包策略。
 
     参数:
         edit_id: 待导出的剪辑 ID。
         project_name: 用户准备导入内容的目标剪映草稿名称。
+        force_ui_automation: 是否忽略旧版草稿直写能力并始终生成UI自动化导入包。
 
     返回:
         包含导出策略、路径、版本和确认信息的任务记录。
@@ -65,7 +68,7 @@ def edit_export_jianying(edit_id: str, project_name: str) -> dict:
         timeline = Timeline.model_validate(edit["timeline"])
         ver_str = _version_str(version_info)
 
-        if exporter is not None:
+        if exporter is not None and not force_ui_automation:
             draft_path = exporter.write(timeline, name)
             result = {
                 "strategy": "direct_write",

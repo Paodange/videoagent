@@ -11,3 +11,9 @@ build/
 output/
 diagnostics/
 backups/
+dist/
+build/
+local-test/
+node_modules/
+bin/
+obj/
